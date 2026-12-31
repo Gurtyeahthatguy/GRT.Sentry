@@ -552,7 +552,10 @@ and requires the same binary byte for byte
 ([scripts/check-reproducible.sh](scripts/check-reproducible.sh)), and runs the
 Windows job above. A release attaches a CycloneDX SBOM for each system,
 listing every crate with its licence and checksum and every rule file with its
-hash, and signs `SHA256SUMS` with the Ed25519 key in
+hash. The `.deb` of a version named in
+[scripts/release-deb.sha256](scripts/release-deb.sha256) is the file the GRT OS
+images hold, built outside GitHub and checked against that hash. The release
+signs `SHA256SUMS` with the Ed25519 key in
 [release-key.pem](release-key.pem), whose SHA-256 over the DER form is
 `8d106d8688f5e6f4c9163ccde81b2dc35e93f121fd45fb6973be5097fbbcf989`:
 

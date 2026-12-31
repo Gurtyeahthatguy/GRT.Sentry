@@ -142,6 +142,25 @@ jobs:
         with:
           toolchain: stable
 
+      # A .deb named in scripts/release-deb.sha256 is the one the GRT OS images hold: it takes the place of the
+      # one built here, from the draft release where it was uploaded, and must match that hash.
+      - name: The .deb of the OS images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="grt-sentry-${GITHUB_REF_NAME#v}-linux-x86_64.deb"
+          if ! grep -q "  $deb\$" scripts/release-deb.sha256; then
+            echo "scripts/release-deb.sha256 does not name $deb, so the one built here is published."
+            exit 0
+          fi
+          gh release download "$GITHUB_REF_NAME" --pattern "$deb" --dir "$RUNNER_TEMP/deb" ||
+            { echo "::error::Upload $deb to a draft release for $GITHUB_REF_NAME first."; exit 1; }
+          (cd "$RUNNER_TEMP/deb" && grep "  $deb\$" "$GITHUB_WORKSPACE/scripts/release-deb.sha256" | sha256sum -c -)
+          cp "$RUNNER_TEMP/deb/$deb" dist/
+          echo "OWN_DEB=1" >> "$GITHUB_ENV"
+
       # What each package is made of, in CycloneDX: every crate with its
       # licence and checksum, every rule file with its hash.
       - name: SBOM
@@ -210,6 +229,11 @@ jobs:
             echo "code-signed, so Windows will warn about an unknown"
             echo "publisher."
             echo
+            if [ "${OWN_DEB:-}" = 1 ]; then
+              echo "The \`.deb\` is the same file the GRT OS images hold. It was built"
+              echo "from this source outside this workflow, which checked its hash."
+              echo
+            fi
             echo "The \`.cdx.json\` files list what each package is made of (CycloneDX)."
             echo
             echo "\`SHA256SUMS\` covers every file: \`sha256sum -c SHA256SUMS\`."
