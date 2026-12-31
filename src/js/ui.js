@@ -21,6 +21,13 @@ export function button(label, onClick, className) {
   return node;
 }
 
+/** Lists repeat the same button labels, so a screen reader also hears what each acts on. */
+export function nameButtons(container, about) {
+  for (const node of container.querySelectorAll("button")) {
+    node.setAttribute("aria-label", `${node.textContent}: ${about}`);
+  }
+}
+
 /** "3 minutes ago", or a full date once it is older than a day. */
 export function timeAgo(timestamp) {
   if (!timestamp) return "never";

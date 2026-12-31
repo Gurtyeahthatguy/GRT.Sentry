@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# On removal, not on upgrade: the blocks are lifted with the program.
+if [ "$1" = "0" ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now grt-sentry-firewall.service >/dev/null 2>&1 || true
+    fi
+    nft delete table inet grtsentry >/dev/null 2>&1 || true
+    rm -rf /var/lib/grt-sentry /run/grt-sentry
+fi
+exit 0

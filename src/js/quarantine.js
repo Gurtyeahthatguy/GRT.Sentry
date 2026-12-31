@@ -10,6 +10,7 @@ import {
   errorText,
   formatCount,
   formatSize,
+  nameButtons,
   formatTime,
   timeAgo,
   toast,
@@ -113,6 +114,7 @@ async function loadQuarantine() {
         "danger"
       )
     );
+    nameButtons(actions, entry.original_path);
     card.append(actions);
     container.append(card, inside);
   }
@@ -141,6 +143,21 @@ function showInspection(node, seen) {
   );
   for (const note of seen.unchecked) add("not checked", note);
   node.append(facts);
+
+  const capabilities = seen.capabilities || [];
+  if (capabilities.length > 0) {
+    node.append(el("h3", null, "What it is able to do"));
+    const list = el("ul", "capabilities");
+    for (const ability of capabilities) {
+      const item = el("li", ability.ordinary ? "ordinary" : null, ability.name);
+      item.append(el("span", "evidence", ` (${ability.evidence.join(", ")})`));
+      list.append(item);
+    }
+    node.append(list);
+    node.append(
+      el("p", "hint", "Read from the functions it imports and the words it carries, without running it. Ordinary programs do the last few too.")
+    );
+  }
 
   if (seen.notable.length > 0) {
     node.append(el("h3", null, "Strings worth a look"));
@@ -195,6 +212,7 @@ async function loadLog() {
         })
       );
     }
+    nameButtons(line, entry.description);
     container.append(line);
   }
 }
@@ -234,6 +252,7 @@ async function loadAllowlist() {
         }
       })
     );
+    nameButtons(actions, entry.label || entry.sha256);
     card.append(actions);
     container.append(card);
   }
@@ -276,6 +295,7 @@ async function loadTrustedIps() {
         }
       })
     );
+    nameButtons(actions, entry.ip);
     card.append(actions);
     container.append(card);
   }

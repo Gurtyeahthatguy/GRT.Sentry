@@ -7,15 +7,17 @@
 //! Everything returns `Result<_, String>`, because these strings reach the
 //! interface and the call sites wrap them in something readable.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::paths;
+use crate::state::Severity;
 
 /// Bumped when the schema changes in a way that needs migrating.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Seconds since the epoch.
 pub fn now() -> i64 {
@@ -58,6 +60,8 @@ fn prepare(conn: &Connection) -> Result<(), String> {
     conn.pragma_update(None, "journal_mode", "WAL").map_err(wrap)?;
     conn.pragma_update(None, "synchronous", "NORMAL").map_err(wrap)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(wrap)?;
+    // A large index or sort would otherwise go through a file in /var/tmp, which the AppArmor profile refuses.
+    conn.pragma_update(None, "temp_store", "MEMORY").map_err(wrap)?;
     apply_schema(conn)
 }
 
@@ -219,7 +223,47 @@ fn apply_schema(conn: &Connection) -> Result<(), String> {
             port INTEGER NOT NULL
         );
 
+        -- What the background watch saw: a file on arrival, a connection.
+        CREATE TABLE IF NOT EXISTS watch_events (
+            at       INTEGER NOT NULL,
+            kind     TEXT NOT NULL,
+            subject  TEXT NOT NULL,
+            title    TEXT NOT NULL,
+            detail   TEXT NOT NULL,
+            severity TEXT NOT NULL
+        );
+
+        -- Programs the watch has seen use the network, so a new one stands out.
+        CREATE TABLE IF NOT EXISTS net_programs (
+            program    TEXT PRIMARY KEY,
+            first_seen INTEGER NOT NULL
+        );
+
+        -- How far each mailbox has been read, so a scan reads only what arrived.
+        CREATE TABLE IF NOT EXISTS mail_progress (
+            path   TEXT PRIMARY KEY,
+            offset INTEGER NOT NULL,
+            size   INTEGER NOT NULL,
+            mtime  INTEGER NOT NULL
+        );
+
+        -- Attachments that matched, kept until their mailbox is rewritten.
+        CREATE TABLE IF NOT EXISTS mail_hits (
+            path     TEXT NOT NULL,
+            offset   INTEGER NOT NULL,
+            subject  TEXT NOT NULL,
+            sender   TEXT NOT NULL,
+            name     TEXT NOT NULL,
+            sha256   TEXT NOT NULL,
+            title    TEXT NOT NULL,
+            detail   TEXT NOT NULL,
+            severity TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS decoy_hits_time ON decoy_hits (at);
+        CREATE INDEX IF NOT EXISTS mail_hits_path ON mail_hits (path);
+        CREATE INDEX IF NOT EXISTS file_cache_sha256 ON file_cache (sha256);
+        CREATE INDEX IF NOT EXISTS watch_events_time ON watch_events (at);
         CREATE INDEX IF NOT EXISTS scan_issues_scan ON scan_issues (scan_id);
         CREATE INDEX IF NOT EXISTS machine_changes_scan ON machine_changes (scan_id);
         CREATE INDEX IF NOT EXISTS action_log_time ON action_log (timestamp DESC);
@@ -231,6 +275,15 @@ fn apply_schema(conn: &Connection) -> Result<(), String> {
     // Version 2: what the rules found in a file, and which rules found it.
     add_column(conn, "file_cache", "content", "TEXT")?;
     add_column(conn, "file_cache", "content_version", "TEXT")?;
+    // Version 8: which quarantined file an entry of the log is about, and the mail read once more,
+    // for the attachments that could not be checked.
+    add_column(conn, "action_log", "quarantine_id", "TEXT")?;
+    let first = conn
+        .execute("INSERT INTO meta (key, value) VALUES ('mail_unchecked', '1') ON CONFLICT(key) DO NOTHING", [])
+        .map_err(wrap)?;
+    if first == 1 {
+        conn.execute_batch("DELETE FROM mail_progress; DELETE FROM mail_hits;").map_err(wrap)?;
+    }
 
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
@@ -735,6 +788,165 @@ pub fn decoy_hits_since(conn: &Connection, since: i64) -> Result<Vec<(String, u3
     rows.collect::<Result<Vec<_>, _>>().map_err(wrap)
 }
 
+// --- the background watch -----------------------------------------------
+
+/// Events kept; older ones go first.
+const WATCH_KEPT: i64 = 10_000;
+
+/// One thing the watch saw, as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchEvent {
+    pub at: i64,
+    pub kind: String,
+    pub subject: String,
+    pub title: String,
+    pub detail: String,
+    pub severity: Severity,
+}
+
+pub fn record_watch_event(conn: &Connection, event: &WatchEvent) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO watch_events (at, kind, subject, title, detail, severity) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![event.at, event.kind, event.subject, event.title, event.detail, severity_name(event.severity)],
+    )
+    .map_err(wrap)?;
+    conn.execute("DELETE FROM watch_events WHERE rowid <= (SELECT MAX(rowid) FROM watch_events) - ?1", params![WATCH_KEPT])
+        .map_err(wrap)?;
+    Ok(())
+}
+
+/// The latest of each event since a moment, newest first.
+pub fn watch_events_since(conn: &Connection, since: i64) -> Result<Vec<WatchEvent>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT MAX(at), kind, subject, title, detail, severity FROM watch_events WHERE at >= ?1
+             GROUP BY kind, subject, title ORDER BY MAX(at) DESC",
+        )
+        .map_err(wrap)?;
+    let rows = stmt
+        .query_map(params![since], |row| {
+            let severity: String = row.get(5)?;
+            Ok(WatchEvent {
+                at: row.get(0)?,
+                kind: row.get(1)?,
+                subject: row.get(2)?,
+                title: row.get(3)?,
+                detail: row.get(4)?,
+                severity: severity_from(&severity),
+            })
+        })
+        .map_err(wrap)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(wrap)
+}
+
+fn severity_name(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Info => "info",
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
+    }
+}
+
+fn severity_from(name: &str) -> Severity {
+    match name {
+        "critical" => Severity::Critical,
+        "warning" => Severity::Warning,
+        _ => Severity::Info,
+    }
+}
+
+pub fn net_programs(conn: &Connection) -> Result<HashSet<String>, String> {
+    let mut stmt = conn.prepare("SELECT program FROM net_programs").map_err(wrap)?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(wrap)?;
+    rows.collect::<Result<HashSet<String>, _>>().map_err(wrap)
+}
+
+pub fn add_net_program(conn: &Connection, program: &str) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO net_programs (program, first_seen) VALUES (?1, ?2)", params![program, now()])
+        .map_err(wrap)?;
+    Ok(())
+}
+
+// --- mail -----------------------------------------------------------------
+
+/// How far a mailbox was read: offset, size and modification time then.
+pub fn mail_progress(conn: &Connection, path: &str) -> Option<(u64, u64, i64)> {
+    conn.query_row("SELECT offset, size, mtime FROM mail_progress WHERE path = ?1", params![path], |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get(2)?))
+    })
+    .ok()
+}
+
+pub fn set_mail_progress(conn: &Connection, path: &str, offset: u64, size: u64, mtime: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO mail_progress (path, offset, size, mtime) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, size = excluded.size, mtime = excluded.mtime",
+        params![path, offset as i64, size as i64, mtime],
+    )
+    .map_err(wrap)?;
+    Ok(())
+}
+
+/// One attachment that matched, as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MailHit {
+    pub path: String,
+    pub offset: u64,
+    pub subject: String,
+    pub sender: String,
+    pub name: String,
+    pub sha256: String,
+    pub title: String,
+    pub detail: String,
+    pub severity: Severity,
+}
+
+pub fn add_mail_hit(conn: &Connection, hit: &MailHit) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO mail_hits (path, offset, subject, sender, name, sha256, title, detail, severity) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![hit.path, hit.offset as i64, hit.subject, hit.sender, hit.name, hit.sha256, hit.title, hit.detail, severity_name(hit.severity)],
+    )
+    .map_err(wrap)?;
+    Ok(())
+}
+
+/// Forgets a mailbox's matches, before it is read again from the start.
+pub fn clear_mail(conn: &Connection, path: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM mail_hits WHERE path = ?1", params![path]).map_err(wrap)?;
+    conn.execute("DELETE FROM mail_progress WHERE path = ?1", params![path]).map_err(wrap)?;
+    Ok(())
+}
+
+/// Every mailbox ever read.
+pub fn mail_paths(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT path FROM mail_progress").map_err(wrap)?;
+    let rows = stmt.query_map([], |row| row.get(0)).map_err(wrap)?;
+    rows.collect::<Result<Vec<String>, _>>().map_err(wrap)
+}
+
+pub fn mail_hits(conn: &Connection) -> Result<Vec<MailHit>, String> {
+    let mut stmt = conn
+        .prepare("SELECT path, offset, subject, sender, name, sha256, title, detail, severity FROM mail_hits ORDER BY path, offset")
+        .map_err(wrap)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let severity: String = row.get(8)?;
+            Ok(MailHit {
+                path: row.get(0)?,
+                offset: row.get::<_, i64>(1)? as u64,
+                subject: row.get(2)?,
+                sender: row.get(3)?,
+                name: row.get(4)?,
+                sha256: row.get(5)?,
+                title: row.get(6)?,
+                detail: row.get(7)?,
+                severity: severity_from(&severity),
+            })
+        })
+        .map_err(wrap)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(wrap)
+}
+
 // --- blocked addresses ----------------------------------------------------
 
 /// Notes that an address went into the firewall, until `expires_at` or for good.
@@ -769,6 +981,15 @@ fn is_blocked(conn: &Connection, ip: &str, at: i64) -> bool {
         Some(Some(expires)) => expires > at,
         None => false,
     }
+}
+
+/// Every block not yet lifted, with when it lifts.
+pub fn active_blocks(conn: &Connection, at: i64) -> Result<Vec<(String, Option<i64>)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT ip, expires_at FROM blocked_ips WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY ip")
+        .map_err(wrap)?;
+    let rows = stmt.query_map(params![at], |r| Ok((r.get(0)?, r.get(1)?))).map_err(wrap)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(wrap)
 }
 
 /// Automatic blocks whose time is up.
@@ -1056,6 +1277,15 @@ pub struct ActionRecord {
     pub reason: Option<String>,
     pub reversible: bool,
     pub reverted: bool,
+    /// The quarantine entry, for a quarantine; entries from before version 8 have none.
+    #[serde(skip)]
+    pub quarantine_id: Option<String>,
+}
+
+/// Ties an entry of the log to the quarantined file it is about.
+pub fn set_action_quarantine(conn: &Connection, id: i64, quarantine_id: &str) -> Result<(), String> {
+    conn.execute("UPDATE action_log SET quarantine_id = ?2 WHERE id = ?1", params![id, quarantine_id]).map_err(wrap)?;
+    Ok(())
 }
 
 pub fn record_action(
@@ -1077,7 +1307,7 @@ pub fn record_action(
 pub fn list_actions(conn: &Connection, limit: u32) -> Result<Vec<ActionRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, timestamp, action, target, reason, reversible, reverted
+            "SELECT id, timestamp, action, target, reason, reversible, reverted, quarantine_id
              FROM action_log ORDER BY timestamp DESC, id DESC LIMIT ?1",
         )
         .map_err(wrap)?;
@@ -1091,6 +1321,7 @@ pub fn list_actions(conn: &Connection, limit: u32) -> Result<Vec<ActionRecord>, 
                 reason: row.get(4)?,
                 reversible: row.get::<_, i64>(5)? != 0,
                 reverted: row.get::<_, i64>(6)? != 0,
+                quarantine_id: row.get(7)?,
             })
         })
         .map_err(wrap)?;
@@ -1099,7 +1330,7 @@ pub fn list_actions(conn: &Connection, limit: u32) -> Result<Vec<ActionRecord>, 
 
 pub fn get_action(conn: &Connection, id: i64) -> Result<Option<ActionRecord>, String> {
     conn.query_row(
-        "SELECT id, timestamp, action, target, reason, reversible, reverted FROM action_log WHERE id = ?1",
+        "SELECT id, timestamp, action, target, reason, reversible, reverted, quarantine_id FROM action_log WHERE id = ?1",
         params![id],
         |row| {
             Ok(ActionRecord {
@@ -1110,11 +1341,22 @@ pub fn get_action(conn: &Connection, id: i64) -> Result<Option<ActionRecord>, St
                 reason: row.get(4)?,
                 reversible: row.get::<_, i64>(5)? != 0,
                 reverted: row.get::<_, i64>(6)? != 0,
+                quarantine_id: row.get(7)?,
             })
         },
     )
     .optional()
     .map_err(wrap)
+}
+
+/// Every block of an address in the action log, once it is unblocked.
+pub fn mark_blocks_reverted(conn: &Connection, ip: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE action_log SET reverted = 1 WHERE target = ?1 AND action IN (?2, ?3)",
+        params![ip, crate::actionlog::kind::BLOCK_IP, crate::actionlog::kind::AUTO_BLOCK],
+    )
+    .map_err(wrap)?;
+    Ok(())
 }
 
 pub fn mark_action_reverted(conn: &Connection, id: i64) -> Result<(), String> {
@@ -1125,6 +1367,21 @@ pub fn mark_action_reverted(conn: &Connection, id: i64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looking_up_a_verdict_by_hash_uses_an_index() {
+        // Without one, each new file read the whole cache, and a home of a
+        // hundred thousand programs took minutes instead of seconds.
+        let conn = open_memory();
+        let plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT vt_verdict FROM file_cache WHERE sha256 = ?1 AND vt_verdict IS NOT NULL AND vt_checked >= ?2 LIMIT 1")
+            .unwrap()
+            .query_map(params!["x", 0], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(plan.iter().any(|step| step.contains("file_cache_sha256")), "{plan:?}");
+    }
 
     #[test]
     fn a_file_is_cached_only_while_size_and_mtime_hold_still() {
@@ -1209,6 +1466,14 @@ mod tests {
         // Opening twice must not try to add the columns again.
         drop(conn);
         open_at(&path).unwrap();
+    }
+
+    #[test]
+    fn nothing_temporary_is_written_outside_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_at(&dir.path().join("sentry.db")).unwrap();
+        let store: i64 = conn.pragma_query_value(None, "temp_store", |row| row.get(0)).unwrap();
+        assert_eq!(store, 2, "2 is memory");
     }
 
     #[test]
@@ -1329,6 +1594,11 @@ mod tests {
 
         mark_action_reverted(&conn, first).unwrap();
         assert!(get_action(&conn, first).unwrap().unwrap().reverted);
+        for _ in 0..2 {
+            crate::actionlog::record(&conn, crate::actionlog::kind::BLOCK_IP, "185.220.101.7", None, true);
+        }
+        mark_blocks_reverted(&conn, "185.220.101.7").unwrap();
+        assert!(list_actions(&conn, 2).unwrap().iter().all(|a| a.reverted));
     }
 
     #[test]

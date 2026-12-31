@@ -1,6 +1,6 @@
 # Installing GRT Sentry
 
-The program is at version **0.5.0**, and the same version runs on Linux and on
+The program is at version **1.0.0**, and the same version runs on Linux and on
 Windows.
 
 ---
@@ -14,19 +14,22 @@ be installed to use them.
 no administrator rights, and it runs from anywhere:
 
 ```bash
-chmod +x grt-sentry-0.5.0-linux-x86_64.AppImage
-./grt-sentry-0.5.0-linux-x86_64.AppImage
+chmod +x grt-sentry-1.0.0-linux-x86_64.AppImage
+./grt-sentry-1.0.0-linux-x86_64.AppImage
 ```
 
 The `.deb` and `.rpm` beside it install through the package manager instead,
 which puts the program in the application menu:
 
 ```bash
-sudo apt install ./grt-sentry-0.5.0-linux-x86_64.deb     # Debian, Ubuntu
-sudo dnf install ./grt-sentry-0.5.0-linux-x86_64.rpm     # Fedora
+sudo apt install ./grt-sentry-1.0.0-linux-x86_64.deb     # Debian, Ubuntu
+sudo dnf install ./grt-sentry-1.0.0-linux-x86_64.rpm     # Fedora
 ```
 
-**Windows.** Take `grt-sentry-0.5.0-windows-x86_64-setup.exe`. The plain `.exe`
+The `.rpm` is not signed yet. `dnf` says so and installs it; `rpm -i` on its
+own, from rpm 6 as in Fedora 45, refuses an unsigned package.
+
+**Windows.** Take `grt-sentry-1.0.0-windows-x86_64-setup.exe`. The plain `.exe`
 beside it is the same program with no installer, for a portable copy. Neither
 is code-signed, so Windows will warn about an unknown publisher.
 
@@ -95,24 +98,26 @@ over is checked by the next scan.
 
 ### The firewall, for Block address
 
-**Linux.** Once, with sudo:
+**Linux.** Nothing to set up beyond nftables itself. Every block sends the
+whole table with it: a `grtsentry` table with four sets and the rules that drop
+traffic to and from whatever is in them, on the way out and on the way in. Two
+of the sets let each address go after 24 hours, for the automatic response. The
+program touches nothing outside that table, and asks for the administrator's
+password once per change.
 
-```bash
-sudo ./scripts/setup-nftables.sh
-```
-
-That creates an nftables table with four empty sets and the rules that drop
-traffic to whatever is in them. Two of the sets let each address go after 24
-hours, for the automatic response. Blocking an address adds one element to a
-set; the program never writes rules. A table made before 0.4 needs the script
-once more, which only adds what is missing. To see what is blocked:
+A restart empties nftables. The `.deb` and the `.rpm` install a service,
+`grt-sentry-firewall`, that makes the table at startup and puts back the
+blocks kept in `/var/lib/grt-sentry/blocked`. Installed any other way, the
+first scan after a restart names the addresses that are no longer blocked and
+offers to block them again. `scripts/setup-nftables.sh` makes the table ahead
+of the first block, for those who want to see it first. To see what is blocked:
 
 ```bash
 sudo nft list table inet grtsentry
 ```
 
-**Windows.** Nothing to set up. Each block becomes an outbound rule in Windows
-Defender Firewall named `GRT Sentry block <address>`, which is also how to find
+**Windows.** Nothing to set up. Each block becomes two rules in Windows
+Defender Firewall, inbound and outbound, both named `GRT Sentry block <address>`, which is also how to find
 them in the firewall interface. The program has to be running as administrator.
 
 ### Failed logins
@@ -161,8 +166,9 @@ put it in `%LOCALAPPDATA%\grt-sentry\`.
 ```
 
 That also removes the scheduled scan. If it was installed from the `.deb` or
-`.rpm`, remove it through the package manager. The AppImage is one file: delete
-it.
+`.rpm`, remove it through the package manager, which also stops the
+`grt-sentry-firewall` service and lifts every block, since nothing would keep
+them any more. The AppImage is one file: delete it.
 
 **Windows.** Through Settings, Apps, or by deleting the portable `.exe`.
 
@@ -176,7 +182,7 @@ What is left behind on purpose, because it is yours:
 Anything still in quarantine is in the first of those. Restore what is wanted
 before deleting it.
 
-The firewall table, if one was created:
+The firewall table, if one was made outside the packages:
 
 ```bash
 sudo nft delete table inet grtsentry

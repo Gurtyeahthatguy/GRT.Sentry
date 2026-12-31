@@ -1,0 +1,32 @@
+# What cargo-deny accepts in GRT Sentry's Rust dependencies; CI runs it on every push and before every release.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[advisories]
+# Every known vulnerability fails. The one exception is a crate without a maintainer and without a known flaw.
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known flaw; it reads log dates here and procfs needs it too" },
+]
+
+[licenses]
+version = 2
+# Licences that let GRT Sentry stay MIT; MPL-2.0 is file by file, and
+# CDLA-Permissive-2.0 covers the certificate list in webpki-roots.
+allow = [
+  "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "0BSD",
+  "CC0-1.0", "Unlicense", "Zlib", "Unicode-3.0", "MPL-2.0", "ISC", "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io only, never from a git repository.
+unknown-registry = "deny"
+unknown-git = "deny"

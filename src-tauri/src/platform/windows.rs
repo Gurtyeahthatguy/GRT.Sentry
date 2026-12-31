@@ -30,8 +30,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    Account, AutostartEntry, BrowserKind, HiddenProcess, KernelModules, LogAccess, PathEntry, ProcessInfo, RawSocket,
-    ScheduleStatus, SpecialFile, TargetSocket,
+    Account, AutostartEntry, BrowserKind, FirewallChange, FirewallStatus, HiddenProcess, KernelModules, LogAccess,
+    PathEntry, ProcessInfo, RawSocket, ScheduleStatus, SpecialFile, TargetSocket,
 };
 
 pub const SYSTEM_NAME: &str = "Windows";
@@ -355,15 +355,15 @@ fn rule_name(ip: &IpAddr) -> String {
     format!("GRT Sentry block {ip}")
 }
 
+/// Two rules under one name, out and in: deleting by name removes both.
 pub fn block_address(ip: &IpAddr) -> Result<(), String> {
     require_elevation()?;
     let name = format!("name={}", rule_name(ip));
     let remote = format!("remoteip={ip}");
-    run_plain(
-        "netsh",
-        &["advfirewall", "firewall", "add", "rule", &name, "dir=out", "action=block", &remote],
-    )
-    .map(|_| ())
+    for dir in ["dir=out", "dir=in"] {
+        run_plain("netsh", &["advfirewall", "firewall", "add", "rule", &name, dir, "action=block", &remote])?;
+    }
+    Ok(())
 }
 
 pub fn unblock_address(ip: &IpAddr) -> Result<(), String> {
@@ -375,13 +375,6 @@ pub fn unblock_address(ip: &IpAddr) -> Result<(), String> {
 /// A firewall rule has no timeout, so the scan removes it when its day is over.
 pub const BLOCKS_EXPIRE: bool = false;
 
-pub fn block_for(ips: &[IpAddr], _hours: i64) -> Result<(), String> {
-    for ip in ips {
-        block_address(ip)?;
-    }
-    Ok(())
-}
-
 pub fn unblock_for(ip: &IpAddr) -> Result<(), String> {
     unblock_address(ip)
 }
@@ -392,6 +385,40 @@ pub fn firewall_ready() -> bool {
 
 pub fn firewall_note() -> &'static str {
     "Windows Defender Firewall, through netsh"
+}
+
+pub fn change_firewall(changes: &[FirewallChange]) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("a test asked to change the firewall".to_string());
+    }
+    for change in changes {
+        match change {
+            FirewallChange::Block(ip, _) => block_address(ip)?,
+            FirewallChange::Unblock(ip) => unblock_address(ip)?,
+        }
+    }
+    Ok(())
+}
+
+/// A second rule with the same name would be a duplicate, so only new blocks are sent.
+pub const REASSERT_BLOCKS: bool = false;
+
+/// Firewall rules are kept across restarts by Windows itself.
+pub fn firewall_status() -> FirewallStatus {
+    if firewall_ready() { FirewallStatus::Kept } else { FirewallStatus::Unavailable }
+}
+
+/// Windows keeps no list apart from its rules, so there is nothing to compare.
+pub fn kept_blocks() -> Option<Vec<String>> {
+    None
+}
+
+pub fn boot_id() -> Option<String> {
+    None
+}
+
+pub fn firewall_command(_args: &[String]) -> Result<String, String> {
+    Err("--firewall is for Linux: Windows keeps its firewall rules across restarts.".to_string())
 }
 
 // --- processes ------------------------------------------------------------
@@ -630,6 +657,132 @@ fn image_path(pid: u32) -> Option<String> {
     (ok != 0).then(|| String::from_utf16_lossy(&buffer[..size as usize]))
 }
 
+/// The committed memory of a process, from VirtualQueryEx.
+pub fn regions(pid: i32) -> Option<Vec<super::Region>> {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid as u32) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut address = 0usize;
+    loop {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        if unsafe { VirtualQueryEx(handle, address as *const _, &mut info, size) } != size {
+            break;
+        }
+        let start = info.BaseAddress as usize;
+        let end = start.saturating_add(info.RegionSize);
+        if info.State == MEM_COMMIT {
+            let executable = info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+            let path = match info.Type {
+                MEM_IMAGE => "[image]",
+                MEM_MAPPED => "[mapped]",
+                _ => "",
+            };
+            out.push(super::Region { start: start as u64, end: end as u64, executable, path: path.to_string() });
+        }
+        if end <= address || out.len() > 100_000 {
+            break;
+        }
+        address = end;
+    }
+    unsafe { CloseHandle(handle) };
+    Some(out)
+}
+
+pub fn read_memory(pid: i32, start: u64, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
+    let handle = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid as u32) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u8; len];
+    let mut read = 0usize;
+    unsafe { ReadProcessMemory(handle, start as usize as *const _, buffer.as_mut_ptr() as *mut _, len, &mut read) };
+    unsafe { CloseHandle(handle) };
+    buffer.truncate(read);
+    (read > 0).then_some(buffer)
+}
+
+/// USB devices Windows has met, from the Enum keys of the registry; a
+/// device whose HID child is served by kbdhid is a keyboard.
+pub fn usb_devices() -> Vec<super::UsbDevice> {
+    let query = |key: &str, value: &str| {
+        Command::new("reg")
+            .args(["query", key, "/s", "/v", value])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let ids = |path: &str| -> Option<(String, String)> {
+        let upper = path.to_ascii_uppercase();
+        let vid = upper.split("VID_").nth(1)?.get(..4)?.to_ascii_lowercase();
+        let pid = upper.split("PID_").nth(1)?.get(..4)?.to_ascii_lowercase();
+        Some((vid, pid))
+    };
+    let keyboards: Vec<(String, String)> = {
+        let text = query("HKLM\\SYSTEM\\CurrentControlSet\\Enum\\HID", "Service");
+        let mut current = String::new();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if line.starts_with("HKEY_") {
+                current = line.to_string();
+            } else if line.to_ascii_lowercase().contains("kbdhid") {
+                out.extend(ids(&current));
+            }
+        }
+        out
+    };
+    let text = query("HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB", "DeviceDesc");
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.starts_with("HKEY_") {
+            current = line.trim().to_string();
+            continue;
+        }
+        let Some((_, description)) = line.split_once("REG_SZ") else { continue };
+        let Some((vendor, product)) = ids(&current) else { continue };
+        // Interfaces of one device carry &MI_ in their key; the device itself does not.
+        if current.to_ascii_uppercase().contains("&MI_") {
+            continue;
+        }
+        let serial = current.rsplit('\\').next().unwrap_or("").to_string();
+        let product_name = description.trim().rsplit(';').next().unwrap_or("").to_string();
+        let keyboard = keyboards.contains(&(vendor.clone(), product.clone()));
+        let id = format!("{vendor}:{product}");
+        out.push(super::UsbDevice {
+            key: format!("{id}:{serial}"),
+            id,
+            maker: String::new(),
+            kinds: vec![if keyboard { "keyboard".to_string() } else { product_name.clone() }],
+            product: product_name,
+            keyboard,
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.dedup_by(|a, b| a.key == b.key);
+    out
+}
+
+/// Only the read-only flag means much on Windows; owners live in ACLs.
+pub fn file_attributes(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(if meta.permissions().readonly() { "read-only".to_string() } else { "writable".to_string() })
+}
+
+/// Windows has no `LD_PRELOAD`; injected libraries show up as private code.
+pub fn preloads(_pid: i32) -> Vec<String> {
+    Vec::new()
+}
+
 // --- signatures, Defender, and this process -------------------------------
 
 /// Whether a file carries a valid Authenticode signature of its own.
@@ -707,6 +860,11 @@ pub fn harden_process() {
 }
 
 /// What confines this process, in one line for the settings page.
+/// No profile exists to be confined by on Windows.
+pub fn confined() -> bool {
+    false
+}
+
 pub fn confinement() -> String {
     "Libraries load only from this machine and System32 first. Windows offers no profile like AppArmor for a desktop program, so the rest of the confinement is the account's own rights."
         .to_string()
@@ -1017,6 +1175,33 @@ pub fn schedule_install(frequency: &str, executable: &Path) -> Result<(), String
     .map(|_| ())
 }
 
+/// A Run entry of the user's own, which needs no administrator rights.
+const WATCH_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const WATCH_VALUE: &str = "GRT Sentry watch";
+
+/// The background watch, started now and at every logon.
+pub fn watch_install(executable: &Path) -> Result<(), String> {
+    let command = format!("\"{}\" --watch", executable.display());
+    run_plain("reg", &["add", WATCH_RUN_KEY, "/v", WATCH_VALUE, "/t", "REG_SZ", "/d", &command, "/f"])?;
+    // A watch already running holds the lock, and the new one leaves at once.
+    std::process::Command::new(executable)
+        .arg("--watch")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("The watch is set to start at logon, but did not start now: {e}"))
+}
+
+pub fn watch_remove() -> Result<(), String> {
+    let _ = run_plain("reg", &["delete", WATCH_RUN_KEY, "/v", WATCH_VALUE, "/f"]);
+    Ok(())
+}
+
+/// Whether the watch is set to start. Whether it runs now is not known here.
+pub fn watch_status() -> (bool, bool) {
+    let installed = run_plain("reg", &["query", WATCH_RUN_KEY, "/v", WATCH_VALUE]).is_ok();
+    (installed, installed)
+}
+
 pub fn schedule_remove() -> Result<(), String> {
     let _ = run_plain("schtasks", &["/delete", "/f", "/tn", TASK_NAME]);
     Ok(())
@@ -1029,6 +1214,7 @@ pub fn schedule_status() -> ScheduleStatus {
             enabled: false,
             frequency: None,
             next_run: None,
+            other_program: None,
             supported: scheduling_supported(),
         };
     };
@@ -1048,6 +1234,7 @@ pub fn schedule_status() -> ScheduleStatus {
         enabled: !status.eq_ignore_ascii_case("Disabled"),
         frequency: field("Schedule Type"),
         next_run: field("Next Run Time"),
+        other_program: None,
         supported: true,
     }
 }
@@ -1095,5 +1282,97 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
     })();
     if let Err(e) = shown {
         eprintln!("grt-sentry: the notification could not be shown: {e}");
+    }
+}
+
+/// What only a real Windows can answer, run by the CI's Windows job as
+/// administrator: `cargo test --release --lib -- --ignored windows_live`.
+#[cfg(test)]
+mod windows_live {
+    use super::*;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    #[ignore]
+    fn a_local_connection_is_closed_with_set_tcp_entry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let (local, remote) = (client.local_addr().unwrap(), client.peer_addr().unwrap());
+        let target = TargetSocket { tcp: true, local: local.ip(), local_port: local.port(), remote: remote.ip(), remote_port: remote.port() };
+        assert_eq!(close_sockets(&[target]).unwrap(), "");
+        client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut byte = [0u8; 1];
+        let ended = matches!(client.read(&mut byte), Ok(0) | Err(_));
+        assert!(ended, "the connection is still open");
+    }
+
+    #[test]
+    #[ignore]
+    fn an_address_is_blocked_in_and_out_and_unblocked() {
+        let ip: IpAddr = "203.0.113.250".parse().unwrap();
+        block_address(&ip).unwrap();
+        let rules = run_plain("netsh", &["advfirewall", "firewall", "show", "rule", &format!("name={}", rule_name(&ip))]).unwrap();
+        unblock_address(&ip).unwrap();
+        assert!(rules.contains("In") && rules.contains("Out"), "{rules}");
+        assert!(run_plain("netsh", &["advfirewall", "firewall", "show", "rule", &format!("name={}", rule_name(&ip))]).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn a_run_value_with_spaces_and_a_scheduled_task_are_listed() {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        run_plain("reg", &["add", key, "/v", "GRT Test Entry", "/t", "REG_SZ", "/d", r"C:\Users\Public\x y\z.exe -q", "/f"]).unwrap();
+        run_plain("schtasks", &["/create", "/f", "/tn", "GRT Test Task", "/tr", r"C:\Users\Public\t.exe", "/sc", "onlogon"]).unwrap();
+        let entries = autostart_entries();
+        let _ = run_plain("reg", &["delete", key, "/v", "GRT Test Entry", "/f"]);
+        let _ = run_plain("schtasks", &["/delete", "/f", "/tn", "GRT Test Task"]);
+        let run = entries.iter().find(|e| e.name == "GRT Test Entry").expect("the Run value");
+        assert_eq!(run.command, r"C:\Users\Public\x y\z.exe -q");
+        assert!(entries.iter().any(|e| e.source == "scheduled task" && e.name.contains("GRT Test Task")));
+    }
+
+    #[test]
+    #[ignore]
+    fn signatures_and_defender_answer() {
+        // This test binary is unsigned; PowerShell 7 is signed in itself.
+        assert_eq!(signed(&std::env::current_exe().unwrap()), Some(false));
+        let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        if pwsh.exists() {
+            assert_eq!(signed(pwsh), Some(true));
+        }
+        assert!(matches!(defender_status(), Some(Ok(_))), "{:?}", defender_status());
+    }
+
+    #[test]
+    #[ignore]
+    fn a_failed_logon_reaches_the_security_log() {
+        let _ = run_plain("auditpol", &["/set", "/subcategory:Logon", "/failure:enable"]);
+        let _ = Command::new("net").args(["use", r"\\127.0.0.1\IPC$", "/user:grt-nobody", "wrong-password"]).output();
+        let LogAccess::Ok(text) = read_auth_log("") else { panic!("the Security log was not read") };
+        assert!(text.contains("<EventID>4625</EventID>"), "no failed logon among {} bytes", text.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn the_background_watch_is_switched_on_and_off() {
+        let harmless = Path::new(r"C:\Windows\System32\whoami.exe");
+        watch_install(harmless).unwrap();
+        assert!(watch_status().0);
+        watch_remove().unwrap();
+        assert!(!watch_status().0);
+    }
+
+    #[test]
+    #[ignore]
+    fn memory_and_usb_can_be_read() {
+        let own = std::process::id() as i32;
+        let regions = regions(own).expect("own memory map");
+        assert!(regions.iter().any(|r| r.executable && r.path == "[image]"));
+        let first = regions.iter().find(|r| r.path == "[image]").unwrap();
+        assert_eq!(read_memory(own, first.start, 2).as_deref(), Some(&b"MZ"[..]));
+        // A runner has no USB devices, but the query must not fail.
+        let _ = usb_devices();
     }
 }

@@ -97,19 +97,15 @@ impl GeoDb {
             return None;
         }
 
-        let record: geoip2::City = self.reader.lookup(ip).ok()?;
-        let location = record.location?;
+        let found = self.reader.lookup(ip).ok()?;
+        let record: geoip2::City = found.decode().ok()??;
 
         Some(GeoInfo {
-            lat: location.latitude?,
-            lon: location.longitude?,
-            city: record.city.and_then(|c| c.names).and_then(|n| n.get("en").map(|s| s.to_string())),
-            country: record
-                .country
-                .as_ref()
-                .and_then(|c| c.names.as_ref())
-                .and_then(|n| n.get("en").map(|s| s.to_string())),
-            country_code: record.country.and_then(|c| c.iso_code.map(|s| s.to_string())),
+            lat: record.location.latitude?,
+            lon: record.location.longitude?,
+            city: record.city.names.english.map(str::to_string),
+            country: record.country.names.english.map(str::to_string),
+            country_code: record.country.iso_code.map(str::to_string),
         })
     }
 }

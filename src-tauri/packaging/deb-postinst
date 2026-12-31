@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Loads the AppArmor profile now, then starts the service that keeps blocks across restarts.
+set -e
+if [ "$1" = "configure" ]; then
+    if command -v apparmor_parser >/dev/null 2>&1 && [ -d /sys/kernel/security/apparmor ]; then
+        apparmor_parser -r -T -W /etc/apparmor.d/usr.bin.grt-sentry 2>/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable grt-sentry-firewall.service >/dev/null 2>&1 || true
+        systemctl restart grt-sentry-firewall.service >/dev/null 2>&1 || true
+    fi
+fi
+exit 0

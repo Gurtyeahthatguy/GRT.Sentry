@@ -3,10 +3,11 @@
 A security scanner for the machine it runs on. It opens, checks, shows what it
 found, and offers something to do about each thing.
 
-- **One answer for the whole machine.** Files, connections, processes,
-  rootkits, startup entries, logins and accounts, browser extensions,
-  privileged files, system folders, packaged programs, the settings that leave
-  a door open, and pending updates.
+- **One answer for the whole machine.** Files, documents and mail
+  attachments, connections, processes and their memory, rootkits, startup
+  entries and ways back in, logins, accounts and the logs themselves, browser
+  extensions, USB devices, privileged files, system folders, packaged
+  programs, the settings that leave a door open, and pending updates.
 - **Offline first.** Files are judged by rules that ship with the program, and
   archives are opened and judged too. VirusTotal adds its engines when given a
   key; nothing depends on it.
@@ -17,8 +18,8 @@ found, and offers something to do about each thing.
 - **Reversible.** Quarantine before deletion, an undo log, and a firewall it
   drives rather than replaces.
 - **Small.** Built for machines with under 4 GB of memory: no framework, no
-  resident process, and a hash cache so the second scan is not the first one
-  again.
+  resident process unless you switch the background watch on, and a hash
+  cache so the second scan is not the first one again.
 
 Ready-made programs for Linux and Windows are attached to each release.
 Building and installing: [INSTALL.md](INSTALL.md).
@@ -44,14 +45,40 @@ to. There is no telemetry, no update check and no analytics. See
 ## What it checks
 
 **Files.** Reads what is in the download folders and runs it through GRT
-Sentry's own rules: reverse shells, scripts that download and run something,
-persistence in cron, launchers and services, PHP web shells, encoded
-PowerShell, Windows script droppers, cryptocurrency miners, ransom notes, and
-the EICAR test file. The rules are [YARA](src-tauri/rules), run by
+Sentry's own rules, 120 of them: reverse shells in every language a Linux
+system carries, scripts that download and run something, persistence in cron,
+launchers, services, udev and Python's startup files, keys and sudo rules
+planted by a script, kernel rootkits and process-hiding libraries, IoT bots,
+Windows attacks on Defender, backups, event logs and User Account Control,
+stealers of browser passwords, chat tokens, wallets and keystrokes, attack
+frameworks such as Mimikatz, Cobalt Strike, Sliver and Metasploit, web shells
+and phishing kits, cryptocurrency miners, ransom notes, and the EICAR test
+file. The rules are [YARA](src-tauri/rules), run by
 [yara-x](https://github.com/VirusTotal/yara-x), and need no network and no key.
+Each has, in [rules/samples.txt](src-tauri/rules/samples.txt), a sample it must
+find and a lookalike it must leave alone.
+
+**Documents that run something.** Word, Excel and PowerPoint files, old and
+new, are opened and their macros read and judged: a macro that runs when the
+document opens and starts a program is critical. PDF objects are decoded,
+compressed streams included, for JavaScript that runs on opening, a program
+launched, or an attachment opened. OneNote files are read for the scripts and
+programs embedded in them, shortcuts for the command they hide, RTF files for
+objects that update themselves and the Equation Editor exploit. Excel 4
+macros, remote templates, the MSDT link and DDE are each a rule.
+
+**Mail attachments.** Thunderbird's and Evolution's mail, Maildir and the
+system mailbox are read message by message, and every attachment is decoded
+and goes through the rules, the indicators and the known hashes, archives and
+documents included. One that could not be checked, such as a zip with a
+password, is listed too. A mailbox is read once: later scans read only what arrived
+since, and what matched stays listed until the message is deleted in the mail
+program. Reading a gigabyte of mail takes about ten seconds and 24 MB.
 
 Archives are opened in memory, never on disk: `.zip` (and `.jar`, `.apk` and
-the other formats that are zips underneath), `.tar`, `.gz`, `.tar.gz` and `.7z`.
+the other formats that are zips underneath), `.tar`, `.gz`, `.xz`, both around a
+`.tar` too, and `.7z`. A RAR, bzip2 or Zstandard archive is not opened, and the
+scan says so, except for the distribution's own in `/usr/lib` and `/usr/share`.
 Every file inside is hashed and run through the rules, and an archive inside an
 archive is opened in turn, three levels down. A file that unpacks to more than
 two hundred times its compressed size is a decompression bomb and is reported
@@ -79,7 +106,51 @@ for. It installs nothing: it shows the list and the command.
 **Processes.** Every process this user may inspect, and where its program
 lives: deleted from the disk, held only in memory, or in a temporary folder
 anyone can write to. A program still running the version an update replaced
-is told apart and mentioned once, as a reminder.
+is told apart and mentioned once, as a reminder. A program whose file is gone
+is read back from memory and judged by the rules.
+
+**Code put into running programs.** A library loaded from a deleted file with
+no newer copy beside it, from a file that only ever existed in memory, or from
+a temporary folder; `LD_PRELOAD` in one process's environment pointing outside
+the system's folders. Run as root, the memory itself is read: executable
+memory that no file backs is normal for every JIT, from browsers to GNOME
+Shell, so it is reported only when a whole program sits in it or when a rule
+matches it. Reading another program's memory takes the right to trace it, so
+on Linux it is done by a child process under an AppArmor profile of its own,
+with no network and nothing to write to, and the main profile never holds
+that right.
+
+**Ways back in.** Every key in `authorized_keys`, yours and root's, a script
+run at every SSH login, jobs queued with `at`, timers started with
+`systemd-run` that no unit file declares, and the lines that set every
+session's environment. They join the startup list: what is there at the first
+scan is taken as given, and a new key, or a known key given a forced command,
+is named.
+
+**Sniffers.** A program holding a packet socket for every protocol, which is
+what reading other programs' traffic takes, and an interface in promiscuous
+mode. DHCP clients and Wi-Fi supplicants, which open such sockets for one
+protocol, and a bridge's ports are told apart; tcpdump and Wireshark are
+information.
+
+**Logs that were edited.** An erased record in `wtmp` or `btmp`, a log that
+ends in the middle of a record, a log cut short in place rather than rotated,
+an archived journal file that changed after journald closed it, and one that
+fails `journalctl --verify`. Each archived journal file is verified once, so
+the check costs nothing after the first scans.
+
+**Rules over the logs.** The lines written since the last scan go through
+[rules written as data](src-tauri/rules/logs.rules): a root shell opened with
+sudo, a service enabled, an SSH login with a key never seen before, root
+logging in with a password, a burst of crashes, an unsigned kernel module, a
+new account, the root password changed, the audit rules removed, a log
+emptied by hand. What they find stays listed for seven days, or until it is
+set aside. Rules of your own go in `log-rules.txt` in the rules folder, in the
+same format.
+
+**USB devices.** Each device is remembered by vendor, product and serial
+number. A new one is mentioned, and a new keyboard is a warning: a stick that
+types attacks is a keyboard as far as the computer knows.
 
 **Rootkits.** What a rootkit hides is found by asking the kernel twice. A
 process that answers at `/proc/PID` but is missing from the listing, a TCP port
@@ -124,17 +195,43 @@ package: one that does not is reported at once. In the parts of `/etc` that
 decide who logs in and what runs as root (`sudoers.d`, `pam.d`, `ld.so.conf.d`,
 `systemd/system`, the cron folders and a few more), a change is quiet when it
 is the package's own version of the file, as after an update, and reported
-otherwise.
+otherwise. An ordinary file in `/dev`, where only devices belong, is reported by
+name; `/dev/shm` is left to the checks on temporary folders.
 
-**Settings that leave a door open.** SSH that lets root or an empty password
-in, sudo rules that give root without a password, a folder on the search path
-that anyone can write to.
+**Settings that leave a door open.** About fifty checks, each answering what a
+setting lets someone do. SSH that lets root or an empty password in, or lets a
+login set its own environment; sudo rules that give root without a password or
+keep `LD_PRELOAD`; a folder on the search path anyone can write to. Kernel
+settings that switch a protection off or start a program as root on every
+crash, module load or device event. Account files and `/etc` that others can
+change, `/etc/shadow` that everyone can read, an account with no password, a
+weak hash, two names for one user, the groups that amount to root. A service,
+cron job or library folder that runs as root what someone else can change. PAM
+rules that let anyone in or hand typed passwords to a program, `LD_PRELOAD` in
+a startup file, a umask that makes new files everyone's, automatic login, keys
+and saved passwords in the home folder that others can read, a hosts file that
+redirects update sites, package sources installed without a signature check,
+NFS and Samba shares open to anyone, a polkit rule that says yes to everything.
+On Windows the same idea reads the registry: User Account Control,
+AlwaysInstallElevated, a password stored for automatic login, WDigest, what
+Winlogon and the LSA start, SMB1, Remote Desktop without Network Level
+Authentication, the firewall profiles, Defender, Windows Update and SmartScreen
+switched off by policy, a debugger hung on a login-screen program, and the
+hosts file.
 
 **System file integrity.** Keeps a hash of a short list of files and says when
-one changes. A system update changes some of them legitimately, so every such
+one changes, and their permissions, owner and extended attributes, which can
+open a file to everyone without changing a byte of it. A system update changes some of them legitimately, so every such
 issue offers "this was expected", which makes the new contents the reference.
 It also reports a library forced into every process that starts, which is how a
 rootkit hides.
+
+**What a program can do.** Look inside, in quarantine, lists what a program or
+script is able to do from the functions it imports and the words it carries,
+without running it: put code into other programs, record keys, take pictures
+of the screen, open a shell for someone at the other end of a connection,
+start itself with the system, read saved passwords, encrypt files across the
+disk. Ordinary abilities such as using the network come last and in grey.
 
 **Your own rules and indicators.** YARA files in `~/.config/grt-sentry/rules/`
 run with every scan, inside archives too. `~/.config/grt-sentry/indicators.txt`
@@ -156,17 +253,48 @@ noted at most every ten seconds and reported at the next scan, with a button to
 block it. It listens only while the window is open, or while
 `grt-sentry --decoy` runs in a terminal, and never as a resident service.
 
+**A background watch.** Off until it is switched on in Settings, and then a
+process of your own, never root's, started at every login: a systemd user unit
+on Linux, a Run entry on Windows. Each new file in the scan folders goes
+through the rules, your indicators and the known hashes as soon as it stops
+growing; VirusTotal waits for the next scan. Every five seconds it looks at the
+connections. A notification comes for a file that matches, for an address
+among your indicators, and for a program that uses the network for the first
+time. An address that is merely new does not get one, since a browser meets
+hundreds a day. It warns and blocks nothing; what it saw is listed by the next
+scan, a file gone since and a connection closed since included. A burst
+becomes one notification every thirty seconds, and a change of settings, rules
+or indicators is picked up within thirty.
+
 **A saved capture.** GRT Sentry never captures traffic, but it reads a `.pcap`
 or `.pcapng` that tcpdump or Wireshark recorded: who talked to whom, on which
 port, how much. Every address is compared with your indicators, and a match
 joins the Status list like any other problem. Only headers are read.
 
+**Known malware hashes.** Lists of SHA-256 hashes of known malware, which you
+download yourself and import in Settings or with `--import-hashes`, such as
+the full SHA-256 list MalwareBazaar publishes. They go into a database of
+their own, so a list of millions costs tens of megabytes on disk and nothing
+in memory, and every file a scan reads is looked up there, inside archives
+too. GRT Sentry fetches no list itself, and ships none.
+
+**Known vulnerabilities.** Security advisories in the OSV format, which you
+download yourself and import in Settings or with `--import-vulns`, such as the
+Debian export of osv.dev (`Debian/all.zip`, about 90 MB, CC-BY 4.0) or its
+Ubuntu one. The Debian export, 194,313 fixed ranges, imports in about four
+seconds into a 21 MB database.
+Each scan compares the installed packages, by source name and with dpkg's own
+version order, with the advisories for this release, and names the packages a
+published fix has not reached. Only fixed advisories are kept, so an up to
+date system says nothing, and a list older than six weeks says so.
+
 **Packaged programs.** dpkg keeps an MD5 of every file it installs and rpm a
-SHA-256. Each program in `bin` and `sbin`, and each PAM module, which decides
-who may log in, is compared with that record. A replaced system program is found
-with no network and no signatures. Configuration files are left out, since
-editing them is what they are for. Only files whose size or change time moved
-are read again, so after the first scan the check costs a few milliseconds.
+SHA-256. Each program in `bin` and `sbin`, each library in the folders every
+program loads them from, and each PAM module, which decides who may log in, is
+compared with that record. A replaced `ls` or `libc` is found with no network
+and no signatures. Configuration files are left out, since editing them is what
+they are for. Only files whose size or change time moved are read again: the
+first scan reads a few gigabytes, the next ones cost a few milliseconds.
 
 ## Linux and Windows
 
@@ -188,14 +316,22 @@ Where Windows cannot answer one, the table says so instead of pretending.
 | Confinement | the AppArmor profile in the `.deb` | libraries only from this machine, System32 first; nothing like AppArmor exists for a desktop program |
 | Startup entries | desktop files, user units, cron | Run keys, Startup folder, scheduled tasks |
 | Pending updates | `apt`, security pocket only | `winget`, every pending upgrade |
+| Known vulnerabilities | Debian and Ubuntu, from imported OSV advisories | **not checked**: no advisories to match installed programs against |
+| Mail attachments | Thunderbird, Evolution, Maildir, `/var/mail` | Thunderbird |
+| Code put into programs | maps, `LD_PRELOAD`, and as root the memory, through a confined child | private executable memory, as administrator |
+| Ways back in | `authorized_keys`, `~/.ssh/rc`, `at`, transient timers, session environment | the OpenSSH key files |
+| Sniffers, edited logs, rules over the logs | checked | **not checked** |
+| New USB devices | sysfs | the registry's `Enum` keys, keyboards through `kbdhid` |
 | Forced libraries | `/etc/ld.so.preload` | `AppInit_DLLs` |
 | Packaged programs | dpkg or rpm records | **not checked**: Windows keeps no record to compare against |
 | Processes | `/proc` | the process list, each program's path and signature |
 | What changed between scans | files, startup entries, accounts, dpkg or rpm packages | files, startup entries, local accounts, installed programs |
 | Hidden processes, ports, modules | compared against `/proc` and `/sys` | **not checked**: no second listing to compare |
 | Privileged files, system folders, SSH, sudo, PATH | checked | **not checked** |
+| Settings that leave a door open | kernel, permissions, accounts, PAM, services, package sources, shares | the registry and the hosts file |
 | Browser extensions | Firefox, Chrome, Chromium, Brave, Edge, Vivaldi | the same |
 | Scheduled scan | systemd user timer | Task Scheduler |
+| Background watch | systemd user unit | a Run entry in the user's registry |
 | Notifications | `notify-send` | a toast, under GRT Sentry's name when installed |
 | Administrator rights | `pkexec`, asked for per action | the whole program runs elevated, or not |
 
@@ -204,11 +340,16 @@ closing a connection and reading the security log need GRT Sentry to have been
 started with **Run as administrator**. It says so rather than failing quietly,
 and everything else works without it.
 
-**The Windows build has never been run by a person.** It compiles, the workflow
-produces it, and the logic it shares with Linux is covered by the tests. The
-parts that call Windows itself have not been watched doing their job. Treat
-this release as one to try rather than one to rely on, and say so in an issue
-if something does not behave.
+**On Windows, only the machines have looked.** Every push runs a job on a
+Windows runner, as administrator, that closes a real connection with
+`SetTcpEntry`, adds and removes firewall rules both ways, lists a Run value
+with spaces in its name and a scheduled task, checks a signed and an unsigned
+program, asks Defender, reads a failed logon from the Security log, switches
+the background watch on and off, and then scans a profile with EICAR, a zip, a
+Run value, a task and an unsigned program running from it planted, each of
+which must be named. The window and the notifications have never been seen
+by a person on Windows. Treat it as a build to try rather than one to rely
+on, and say so in an issue if something does not behave.
 
 ## Using it
 
@@ -262,8 +403,8 @@ it.
 
 **The Connections tab** is the full list of open sockets, with the process that
 owns each one and where the remote address is announced from. *Close* ends one
-connection; *Trust* stops that address being reported. The filter box matches
-process names, addresses and places. *Read a capture* opens a saved `.pcap` or
+connection; *Block address* adds the address to the firewall; *Trust* stops it
+being reported. The filter box matches process names, addresses and places. *Read a capture* opens a saved `.pcap` or
 `.pcapng` and lists its conversations, biggest first, with any address from
 your indicators at the top.
 
@@ -311,6 +452,12 @@ grt-sentry --report        print the last scan in full, to save or send
 grt-sentry --compare       print what changed between the last two scans
 grt-sentry --connections   list the active network connections
 grt-sentry --decoy         listen on the decoy port until stopped, and print who knocks
+grt-sentry --watch         check new files and connections until stopped, and notify
+grt-sentry --memory        as root, print what other programs' memory holds, as JSON
+grt-sentry --import-hashes FILE [NAME]
+                           import a list of known malware SHA-256 hashes
+grt-sentry --import-vulns FILE [NAME]
+                           import security advisories in the OSV format
 grt-sentry --where         print where the data, configuration and quarantine live
 ```
 
@@ -357,7 +504,7 @@ during a scan and nothing else.
 cd src-tauri && cargo test
 ```
 
-278 tests. Among them: with no key and no network, EICAR is found on its own
+396 tests, and 17 more run by hand or by the Windows job. Among them: with no key and no network, EICAR is found on its own
 and inside a zip; a zip, a gzip and a tar.gz bomb are each stopped and named,
 and an honest log file that compresses well is not; a replaced program in a fake
 dpkg tree is found and an untouched one is not; every rule has a sample it must
@@ -393,22 +540,25 @@ machine's real life, and the history already knows them. On a desktop Debian ins
 190,000 files, 9 GB and 177,000 archive members in 83 seconds, no alarms, and
 171 MB of memory at the peak.
 
-```bash
-./scripts/test-planted.py <debian-live.iso> <grt-sentry.deb>
-```
+A home made up of half a million files, 116,000 of them programs, scripts,
+archives and documents, is scanned the first time in 36 seconds and the
+second in under two, with 133 MB at the peak; the test that builds it is
+`half_a_million_files_stay_within_the_budget`, run by hand.
 
-Boots a Debian live image in QEMU with no network, installs the package, and
-scans the untouched system as the live user and as root: neither may raise an
-alarm. Then it plants 26 samples, among them a replaced `whoami`, a
-set-user-ID shell in `/tmp`, a cron job and a systemd unit, a second root
-account, a sudo rule without a password, a process run from a deleted file,
-and a library in `/etc/ld.so.preload` that hides a process from every listing
-of `/proc`. All 26 must be named. A last root scan with the automatic response
-on must call none of them new, and must block for a day an address that keeps
-failing to log in. Last run: 26 of 26 with the knock on the decoy port, no
-alarm on the clean image, none of the 22 alarms called new the second time,
-the address blocked for a day, the new account and cron job named among the
-changes, the profile in enforce and no AppArmor denial.
+Every push also runs `cargo-deny`, `cargo-audit` and `npm audit` against known
+vulnerabilities, licences and sources (what passes, and why, is in
+[src-tauri/deny.toml](src-tauri/deny.toml)), builds the same commit twice
+and requires the same binary byte for byte
+([scripts/check-reproducible.sh](scripts/check-reproducible.sh)), and runs the
+Windows job above. A release attaches a CycloneDX SBOM for each system,
+listing every crate with its licence and checksum and every rule file with its
+hash, and signs `SHA256SUMS` with the Ed25519 key in
+[release-key.pem](release-key.pem), whose SHA-256 over the DER form is
+`8d106d8688f5e6f4c9163ccde81b2dc35e93f121fd45fb6973be5097fbbcf989`:
+
+```bash
+openssl pkeyutl -verify -pubin -inkey release-key.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+```
 
 ```bash
 ./scripts/check-weight.sh
@@ -430,14 +580,19 @@ To look at the interface without building anything:
   first run records what starts automatically and what the system files contain
   now. On a machine already suspected of being compromised, investigate from
   outside it.
-- The rules are a few dozen, written for this program to catch the obvious
-  shapes. They are not a signature database and do not name malware families.
-  Something new and careful will match none of them.
+- The rules are about a hundred and twenty, written for this program to catch
+  the shapes attacks keep taking. They are not a signature database and name
+  only a few tool families. Something new and careful will match none of them.
+- Reading memory is a sample, not a full picture: at most 128 MB a process and
+  a gigabyte a scan, executable memory only, and only as root.
 - VirusTotal knows about files, not behaviour. New malware is a file nobody has
   seen, which this reports as exactly that: an absence of information, not a
   clean bill of health.
-- The package check covers programs and PAM modules, not libraries. A replaced
-  `libc` is outside it.
+- The package check covers programs, shared libraries and PAM modules, not the
+  plugins a program keeps in a folder of its own. Root can also rewrite the
+  package records it compares with.
+- Of the programs waiting for connections from the network only SSH is judged,
+  and on Linux nothing says that the system's firewall is off.
 - An ordinary user sees only part of the machine: processes of other users,
   `/etc/sudoers` and `/etc/sudoers.d` are root's, and TCP ports below 1024
   cannot be probed. `sudo grt-sentry --scan` sees all of it.
@@ -446,11 +601,13 @@ To look at the interface without building anything:
   boot from a live USB and look from outside.
 - The geolocation says where the network announcing an address is registered.
   That is a data centre or a provider, not a person and not a street.
-- Blocking an address stops this machine reaching it. It is an outbound rule,
-  not an inbound firewall; for a stranger knocking on SSH that is enough, since
-  no answer gets back.
-- The blocks that last 24 hours need `scripts/setup-nftables.sh` run again on
-  a table made before 0.4, which adds the two sets that time out. On Windows a
+- Blocking an address cuts it off both ways: this machine does not reach it,
+  and it does not reach this machine. On Linux a restart empties the firewall:
+  the `.deb` and `.rpm` put the blocks back at startup, and otherwise the next
+  scan offers to. Restarting the nftables service is followed by the same
+  service; a `flush ruleset` typed by hand is not.
+- On Windows a block made before 1.0 is outbound only, until it is removed
+  and made again. On Windows a
   firewall rule cannot expire, so the first scan run as administrator after the
   day removes it.
 - The password on an evidence archive is a convention, not protection: anyone
@@ -465,6 +622,11 @@ To look at the interface without building anything:
 - A Windows program signed through a system catalog rather than in its own
   file reads as unsigned, so only programs under the user's profile are
   checked, where catalogs do not reach.
+
+## People
+
+- Max Hughes ([MaxHughesAnCap](https://github.com/MaxHughesAnCap)), creative collaborator.
+- [sofialas](https://github.com/sofialas), design.
 
 ## Licence
 

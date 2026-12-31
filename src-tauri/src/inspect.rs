@@ -41,6 +41,8 @@ pub struct Inspection {
     /// person looks for first.
     pub notable: Vec<String>,
     pub hits: Vec<RuleHit>,
+    /// What a program or script is able to do, from its imports and strings.
+    pub capabilities: Vec<crate::capabilities::Capability>,
     pub members: u32,
     pub unchecked: Vec<String>,
 }
@@ -74,6 +76,10 @@ pub fn inspect(path: &Path, original_name: &str, limits: &Limits) -> Result<Insp
     let notable = strings.iter().filter(|s| is_notable(s)).take(60).cloned().collect();
     let kind = identify(&window);
     let disguise = disguise(original_name, &kind);
+    let capabilities = match kind.family() {
+        "program" | "script" => crate::capabilities::of(&window),
+        _ => Vec::new(),
+    };
     let report = content::inspect(path, limits);
 
     Ok(Inspection {
@@ -87,6 +93,7 @@ pub fn inspect(path: &Path, original_name: &str, limits: &Limits) -> Result<Insp
         strings_total,
         notable,
         hits: report.hits,
+        capabilities,
         members: report.members,
         unchecked: report.unchecked.iter().map(|u| u.sentence()).collect(),
     })
@@ -374,7 +381,8 @@ fn disguise(name: &str, kind: &Kind) -> Option<String> {
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" => "image",
         "txt" | "csv" | "log" | "md" | "html" | "htm" | "desktop" => "text",
         "zip" | "gz" | "tgz" | "7z" | "rar" | "tar" | "bz2" | "xz" | "zst" | "jar" | "apk" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "cab" => "archive",
-        "exe" | "dll" | "scr" | "com" | "sys" | "so" | "bin" | "elf" | "appimage" => "program",
+        // A DOS .com has no header at all, so its contents can never contradict the name.
+        "exe" | "dll" | "scr" | "sys" | "so" | "elf" | "appimage" => "program",
         "sh" | "py" | "pl" | "rb" | "bash" | "js" | "ps1" | "vbs" | "bat" | "cmd" => "script",
         _ => return None,
     };
@@ -425,6 +433,7 @@ mod tests {
         assert!(disguise("report.docx", &Kind::Zip).is_none());
         assert!(disguise("run.sh", &Kind::Text).is_none());
         assert!(disguise("no-extension", &pe).is_none());
+        assert!(disguise("eicar.com", &Kind::Text).is_none(), "a .com has no header to contradict");
     }
 
     #[test]

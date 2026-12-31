@@ -66,6 +66,8 @@ pub enum IssueKind {
     FolderChanged,
     /// Someone connected to the decoy port.
     DecoyTouched,
+    /// Addresses the firewall stopped blocking at a restart.
+    BlocksLost,
     /// A module could not run, for want of a key or a permission.
     ModuleUnavailable,
 }
@@ -165,6 +167,8 @@ pub enum IssueTarget {
     BlockProposal { ips: Vec<String> },
     /// Nothing to act on.
     Informational,
+    /// Nothing to act on, but told apart by more than its title without numbers.
+    Noted { key: String },
 }
 
 /// An issue together with what it refers to.
@@ -184,6 +188,11 @@ impl Finding {
     /// A finding with nothing to act on.
     pub fn note(issue: Issue) -> Self {
         Self { issue, target: IssueTarget::Informational }
+    }
+
+    /// A finding with nothing to act on, the same one only while `key` is.
+    pub fn keyed(issue: Issue, key: String) -> Self {
+        Self { issue, target: IssueTarget::Noted { key } }
     }
 }
 

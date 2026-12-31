@@ -27,6 +27,8 @@ enum Indicator {
 #[derive(Debug, Clone, Default)]
 pub struct Indicators {
     entries: Vec<(Indicator, String)>,
+    /// Why the file could not be read, for the scan to say.
+    pub trouble: Option<String>,
 }
 
 pub fn indicators_path() -> PathBuf {
@@ -92,11 +94,17 @@ impl Indicators {
                 Some((indicator, note))
             })
             .collect();
-        Self { entries }
+        Self { entries, trouble: None }
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(indicators_path()).map(|t| Self::parse(&t)).unwrap_or_default()
+        let path = indicators_path();
+        match std::fs::read(&path) {
+            // Text that is not UTF-8 is most likely Latin-1, where each byte is its character.
+            Ok(bytes) => Self::parse(&text_of(&bytes).unwrap_or_else(|| bytes.iter().map(|b| char::from(*b)).collect())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => Self { trouble: Some(format!("Your indicators were not used: {} cannot be read: {e}", path.display())), ..Self::default() },
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -138,6 +146,26 @@ impl Indicators {
     }
 }
 
+/// UTF-8, or UTF-16 with its mark as Windows editors save it; anything else is `None`.
+pub fn text_of(bytes: &[u8]) -> Option<String> {
+    let wide = |order: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|pair| order([pair[0], pair[1]])).collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).to_vec()).ok(),
+    }
+}
+
+/// Changes whenever the indicators file does, so cached results are redone.
+pub fn fingerprint() -> String {
+    std::fs::read(indicators_path())
+        .map(|bytes| format!("{:x}", Sha256::digest(&bytes))[..16].to_string())
+        .unwrap_or_default()
+}
+
 /// The user's rules, compiled for one scan.
 #[derive(Default)]
 pub struct OwnRules {
@@ -164,7 +192,17 @@ pub fn load_rules() -> OwnRules {
     let mut compiled = 0;
     let mut errors = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let text = match std::fs::read(file).map(|bytes| text_of(&bytes)) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                errors.push(format!("{} was not used: it is not UTF-8 text.", file.display()));
+                continue;
+            }
+            Err(e) => {
+                errors.push(format!("{} was not used: {e}", file.display()));
+                continue;
+            }
+        };
         hasher.update(file.to_string_lossy().as_bytes());
         hasher.update(text.as_bytes());
         compiler.new_namespace(&format!("own{index}"));
@@ -218,6 +256,36 @@ mod tests {
         let ind = Indicators::parse("0.0.0.0/0 any\n");
         assert!(ind.match_ip(&"8.8.8.8".parse().unwrap()).is_some());
         assert!(ind.match_ip(&"::1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_file_saved_in_another_encoding_still_counts_or_is_named() {
+        let text = "# attività\nsocietà.exe known\n";
+        let wide = |order: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(order).collect::<Vec<u8>>();
+        let latin: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::isolated_config_dir(dir.path());
+        std::fs::create_dir_all(rules_dir()).unwrap();
+        for bytes in [
+            text.as_bytes().to_vec(),
+            [b"\xEF\xBB\xBF".as_slice(), text.as_bytes()].concat(),
+            [vec![0xFF, 0xFE], wide(u16::to_le_bytes)].concat(),
+            [vec![0xFE, 0xFF], wide(u16::to_be_bytes)].concat(),
+            latin,
+        ] {
+            std::fs::write(indicators_path(), bytes).unwrap();
+            let loaded = Indicators::load();
+            assert!(loaded.trouble.is_none() && loaded.len() == 1);
+            assert!(loaded.match_name("società.exe").is_some());
+        }
+        std::fs::remove_file(indicators_path()).unwrap();
+        assert!(Indicators::load().trouble.is_none());
+        std::fs::create_dir(indicators_path()).unwrap();
+        assert!(Indicators::load().trouble.is_some());
+
+        std::fs::write(rules_dir().join("mine.yar"), b"// attivit\xE0\nrule a { condition: true }\n").unwrap();
+        let own = load_rules();
+        assert!(own.errors.len() == 1 && own.errors[0].contains("mine.yar"), "{:?}", own.errors);
     }
 
     #[test]

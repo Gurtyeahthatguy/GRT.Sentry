@@ -44,25 +44,32 @@ pub fn quarantine_file(conn: &Connection, path: &str, reason: &str) -> Result<St
     let id = uuid::Uuid::new_v4().to_string();
     let destination = dir.join(format!("{id}.bin"));
 
-    move_file(source, &destination, &sha256)?;
-
-    platform::seal(&destination)
-        .map_err(|e| format!("Cannot lock {}: {e}", destination.display()))?;
-
     let entry = QuarantineEntry {
         id: id.clone(),
         original_path: path.to_string(),
         quarantine_path: destination.to_string_lossy().into_owned(),
-        sha256,
+        sha256: sha256.clone(),
         quarantined_at: db::now(),
         reason: Some(reason.to_string()),
         original_mode,
     };
+    // The row goes in first: a file moved without one could not be found again.
     db::add_quarantine(conn, &entry)?;
+    if let Err(e) = move_file(source, &destination, &sha256) {
+        let _ = db::remove_quarantine(conn, &id);
+        return Err(e);
+    }
+    if let Err(e) = platform::seal(&destination) {
+        if move_file(&destination, source, &sha256).is_ok() {
+            let _ = db::remove_quarantine(conn, &id);
+        }
+        return Err(format!("Cannot lock {}: {e}", destination.display()));
+    }
 
     // The path no longer holds what the cache says it does.
     let _ = db::forget_file(conn, path);
-    actionlog::record(conn, actionlog::kind::QUARANTINE, path, Some(reason), true);
+    let logged = actionlog::record(conn, actionlog::kind::QUARANTINE, path, Some(reason), true);
+    let _ = db::set_action_quarantine(conn, logged, &id);
 
     Ok(id)
 }
@@ -393,5 +400,37 @@ mod tests {
         let conn = crate::db::open_memory();
         assert!(quarantine_file(&conn, "/nonexistent/file", "test").is_err());
         assert!(list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_database_that_refuses_the_row_leaves_the_file_where_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = testenv::isolated_data_dir(&tmp.path().join("data"));
+        let victim = tmp.path().join("thesis.odt");
+        fs::write(&victim, b"years of work").unwrap();
+        let conn = crate::db::open_memory();
+        conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON quarantine BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;").unwrap();
+        assert!(quarantine_file(&conn, victim.to_str().unwrap(), "test").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"years of work");
+        assert_eq!(fs::read_dir(paths::quarantine_dir()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_moved_leaves_no_row() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = testenv::isolated_data_dir(&tmp.path().join("data"));
+        let folder = tmp.path().join("dir");
+        fs::create_dir(&folder).unwrap();
+        let victim = folder.join("x.run");
+        fs::write(&victim, b"bad").unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let conn = crate::db::open_memory();
+        let answer = quarantine_file(&conn, victim.to_str().unwrap(), "test");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(answer.is_err());
+        assert!(victim.exists() && list(&conn).unwrap().is_empty());
+        assert_eq!(fs::read_dir(paths::quarantine_dir()).unwrap().count(), 0);
     }
 }

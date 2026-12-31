@@ -17,6 +17,7 @@ export const api = {
 
   listConnections: () => invoke("list_connections"),
   closeConnection: (socket) => invoke("close_connection", { socket }),
+  blockAddress: (ip) => invoke("block_address", { ip }),
 
   resolveIssue: (issueId, action, note) => invoke("resolve_issue", { issueId, action, note }),
 
@@ -53,4 +54,11 @@ export const api = {
   setSchedule: (enabled, frequency) => invoke("set_schedule", { enabled, frequency }),
   setWatcher: (enabled) => invoke("set_watcher", { enabled }),
   setDecoy: (enabled, port) => invoke("set_decoy", { enabled, port }),
+  setBackgroundWatch: (enabled) => invoke("set_background_watch", { enabled }),
+  importHashList: (path, name) => invoke("import_hash_list", { path, name }),
+  listHashLists: () => invoke("list_hash_lists"),
+  removeHashList: (id) => invoke("remove_hash_list", { id }),
+  importVulnList: (path, name) => invoke("import_vuln_list", { path, name }),
+  listVulnLists: () => invoke("list_vuln_lists"),
+  removeVulnList: (id) => invoke("remove_vuln_list", { id }),
 };

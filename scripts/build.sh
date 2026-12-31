@@ -22,7 +22,8 @@ cd "$HERE"
 
 if [[ -f "$DATABASE" ]]; then
   echo "Including the GeoLite2 database ($(du -h "$DATABASE" | cut -f1))."
-  exec npx tauri build --config src-tauri/tauri.geoip.conf.json "$@"
+  npx tauri build --config src-tauri/tauri.geoip.conf.json "$@"
+  exec ./scripts/repack-deb.sh
 fi
 
 echo "Note: no GeoLite2 database at src-tauri/resources/, so connections will"
@@ -30,4 +31,5 @@ echo "have no place attached to them. Everything else works. To add it:"
 echo
 echo "    ./scripts/fetch-geoip.sh <maxmind-license-key> src-tauri/resources"
 echo
-exec npx tauri build "$@"
+npx tauri build "$@"
+exec ./scripts/repack-deb.sh

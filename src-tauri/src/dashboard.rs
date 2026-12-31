@@ -13,8 +13,8 @@ use crate::state::{
     Action, AppState, Finding, Issue, IssueKind, IssueTarget, Severity, Snapshot, SystemStatus,
 };
 use crate::{
-    accounts, actionlog, audit, authlog, autostart, db, decoy, defender, extensions, folders, history, indicators, integrity, netmon,
-    packages, platform, privilege, processes, response, rootkit, scanner, timeline, updates,
+    accounts, actionlog, audit, authlog, autostart, db, decoy, defender, extensions, folders, hardening, history, indicators, integrity, netmon,
+    packages, platform, privilege, mail, processes, response, rootkit, scanner, timeline, updates, watch,
 };
 
 fn phase(name: &str, message: &str) -> scanner::ScanProgress {
@@ -63,6 +63,23 @@ pub async fn scan(
     {
         let conn = state.db.lock().unwrap();
         response::lift_expired(&conn, db::now());
+    }
+
+    // A list that cannot be read protects from nothing, so it is a problem and not a note.
+    for (what, path, trouble) in [
+        ("known malware", crate::knownhashes::database_path(), crate::knownhashes::trouble()),
+        ("known vulnerabilities", crate::vulns::database_path(), crate::vulns::trouble()),
+    ] {
+        let Some(trouble) = trouble else { continue };
+        findings.push(Finding::note(Issue {
+            kind: IssueKind::ModuleUnavailable,
+            severity: Severity::Warning,
+            title: format!("The imported list of {what} is damaged"),
+            location: path.display().to_string(),
+            detail: Some(format!("Nothing was compared with it in this scan: {trouble}. Delete that file and import the list again in Settings.")),
+            actions: vec![Action::ignore()],
+            ..Default::default()
+        }));
     }
 
     // 1. Files, the slow module and the only one that uses the network.
@@ -122,12 +139,15 @@ pub async fn scan(
         message: "Checking for security updates".into(),
     });
     findings.extend(updates::findings());
+    findings.extend(crate::vulns::findings());
     findings.extend(defender::findings());
 
     // Without the database, which it does not need: on Windows it checks
     // signatures, which takes a while.
     progress(phase("processes", "Checking where running programs come from"));
     findings.extend(processes::findings(&own_indicators));
+    progress(phase("memory", "Looking for code put into running programs"));
+    findings.extend(crate::memory::findings(&crate::content::Limits::loaded(&config)));
 
     // 4, 5, 6. The cheap ones, all reading small files.
     {
@@ -153,6 +173,7 @@ pub async fn scan(
             response::respond(&conn, &mut logins, config.auto_block_after, db::now());
         }
         findings.extend(logins);
+        findings.extend(crate::logrules::findings(&conn, db::now()));
 
         progress(scanner::ScanProgress {
             phase: "integrity".into(),
@@ -169,6 +190,12 @@ pub async fn scan(
         progress(phase("extensions", "Checking browser extensions"));
         findings.extend(extensions::findings(&conn));
         findings.extend(decoy::findings(&conn, db::now()));
+        findings.extend(crate::firewall::findings(&conn, db::now()));
+        findings.extend(crate::usb::findings(&conn));
+        findings.extend(watch::findings(&conn, db::now()));
+
+        progress(phase("mail", "Checking mail attachments"));
+        findings.extend(mail::findings(&conn, &crate::content::Limits::loaded(&config)));
     }
 
     // The deeper system checks, each a walk or a probe of its own.
@@ -177,6 +204,12 @@ pub async fn scan(
         {
             let conn = state.db.lock().unwrap();
             findings.extend(rootkit::findings(&conn));
+        }
+        findings.extend(crate::sniffers::findings());
+        progress(phase("logs", "Checking that the logs were not edited"));
+        {
+            let conn = state.db.lock().unwrap();
+            findings.extend(crate::logtamper::findings(&conn));
         }
 
         progress(phase("privileges", "Looking for files that hand out privilege"));
@@ -191,8 +224,9 @@ pub async fn scan(
             findings.extend(folders::findings(&conn));
         }
 
-        progress(phase("settings", "Checking SSH, sudo and the search path"));
+        progress(phase("settings", "Checking the settings that leave a door open"));
         findings.extend(audit::findings());
+        findings.extend(hardening::findings());
     }
 
     // Packaged programs. Slow the first time, so the database is locked
@@ -202,7 +236,7 @@ pub async fn scan(
             phase: "packages".into(),
             current: 0,
             total: 0,
-            message: "Comparing system programs with their packages".into(),
+            message: "Comparing system programs and libraries with their packages".into(),
         });
         findings.extend(packages::findings(&state.db, &state.cancel, progress));
     }
@@ -473,6 +507,34 @@ mod tests {
 
         assert!(target_of(&state, &id).is_none(), "the target goes with the issue");
         assert!(current(&state).clean, "the last problem leaving makes the machine clean again");
+    }
+
+    #[tokio::test]
+    async fn a_file_in_an_imported_list_is_known_malware_on_its_own_and_in_a_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::isolated_data_dir(data.path());
+        // Bytes no rule knows, so only the list can name them.
+        let payload = b"GRT test payload that no rule matches, 7f3a".to_vec();
+        std::fs::write(dir.path().join("setup.exe"), &payload).unwrap();
+        {
+            let file = std::fs::File::create(dir.path().join("parcel.zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("inner/tool.bin", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, &payload).unwrap();
+            zip.finish().unwrap();
+        }
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&payload));
+        let list = data.path().join("list.txt");
+        std::fs::write(&list, format!("{sha}\n")).unwrap();
+        crate::knownhashes::import(&list, "test list").unwrap();
+
+        let state = state_for(dir.path());
+        let status = scan(&state, None, &|_| {}).await.unwrap();
+        let known: Vec<&Issue> = status.issues.iter().filter(|i| i.title.starts_with("Known malware")).collect();
+        assert_eq!(known.len(), 2, "{:?}", status.issues.iter().map(|i| &i.title).collect::<Vec<_>>());
+        assert!(known.iter().all(|i| i.severity == Severity::Critical));
+        assert!(known.iter().any(|i| i.title.contains("inside the archive")));
     }
 
     #[tokio::test]

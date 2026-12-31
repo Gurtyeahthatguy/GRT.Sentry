@@ -4,8 +4,10 @@
 //! dpkg keeps an MD5 of every file it puts on the disk and rpm a SHA-256, so a
 //! system program that was replaced can be found without a network and
 //! without signatures. The check covers the places a rootkit replaces things:
-//! the `bin` and `sbin` directories and the PAM modules that decide who may
-//! log in. Configuration files are left out, since editing them is what they
+//! the `bin` and `sbin` directories, the libraries in the folders every
+//! program loads them from, and the PAM modules that decide who may log in.
+//! A program's own plugins, in folders below those, are not read.
+//! Configuration files are left out, since editing them is what they
 //! are for; dpkg does not even record a hash for them.
 //!
 //! A file is hashed again only when its size or change time moved. The change
@@ -74,8 +76,15 @@ pub fn in_scope(relative: &str) -> bool {
     let parts: Vec<&str> = relative.split('/').collect();
     match parts.as_slice() {
         ["lib" | "lib64", "security", name] | ["lib" | "lib64", _, "security", name] => name.starts_with("pam_"),
+        ["lib" | "lib64" | "lib32", name] => is_library(name),
+        ["lib", triplet, name] => triplet.contains("-linux-") && is_library(name),
         _ => false,
     }
+}
+
+/// `libc.so.6`, `ld-linux-x86-64.so.2`, `libreadline.so`.
+fn is_library(name: &str) -> bool {
+    name.ends_with(".so") || name.contains(".so.")
 }
 
 // --- dpkg -----------------------------------------------------------------
@@ -150,7 +159,8 @@ pub fn dpkg_manifest(info_dir: &Path, root: &Path) -> Result<Vec<PackagedFile>, 
 // --- rpm ------------------------------------------------------------------
 
 /// The query format `rpm -qa` is asked for: digest, flags, package, path.
-pub const RPM_QUERY_FORMAT: &str = "[%{FILEDIGESTS}\\t%{FILEFLAGS:fflags}\\t%{NAME}\\t%{FILENAMES}\\n]";
+/// `%{=NAME}` repeats the name on every file; rpm 6 refuses a bare `%{NAME}` there.
+pub const RPM_QUERY_FORMAT: &str = "[%{FILEDIGESTS}\\t%{FILEFLAGS:fflags}\\t%{=NAME}\\t%{FILENAMES}\\n]";
 
 /// The output of `rpm -qa --qf RPM_QUERY_FORMAT`, in scope and without
 /// configuration files.
@@ -293,7 +303,7 @@ pub fn verify(
                 phase: "packages".into(),
                 current: index as u32,
                 total,
-                message: "Comparing system programs with their packages".into(),
+                message: "Comparing system programs and libraries with their packages".into(),
             });
         }
 
@@ -383,14 +393,16 @@ fn mismatch_finding(mismatch: &Mismatch, manager: Manager) -> Finding {
         Some(name) => format!("It was installed by the package {name}"),
         None => "It was installed by the package manager".to_string(),
     };
+    let name = mismatch.path.rsplit('/').next().unwrap_or_default();
+    let what = if is_library(name) { "library" } else { "program" };
     Finding::new(
         Issue {
             kind: IssueKind::PackageMismatch,
             severity: Severity::Critical,
-            title: format!("System program differs from its package: {}", mismatch.path),
+            title: format!("System {what} differs from its package: {}", mismatch.path),
             location: mismatch.path.clone(),
             detail: Some(format!(
-                "{origin}, and its contents no longer match what the package put there. Replacing a system program is how a rootkit hides; the innocent explanations are an update that is still running and a change someone made here on purpose.\n\n\
+                "{origin}, and its contents no longer match what the package put there. Replacing a system {what} is how a rootkit hides; the innocent explanations are an update that is still running and a change someone made here on purpose.\n\n\
                  The package manager can confirm it on its own:\n\n    sudo {}\n\n\
                  If the change was intended, confirm it and this file is quiet until it changes again.",
                 manager.verify_command(mismatch.package.as_deref())
@@ -425,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scope_is_programs_and_pam_modules() {
+    fn the_scope_is_programs_shared_libraries_and_pam_modules() {
         assert!(in_scope("usr/bin/ls"));
         assert!(in_scope("/bin/ls"));
         assert!(in_scope("sbin/sshd"));
@@ -436,7 +448,14 @@ mod tests {
         assert!(!in_scope("usr/bin/"));
         assert!(!in_scope("usr/share/doc/ls/README"));
         assert!(!in_scope("etc/ssh/sshd_config"));
-        assert!(!in_scope("usr/lib/x86_64-linux-gnu/libc.so.6"));
+        for library in ["usr/lib/x86_64-linux-gnu/libc.so.6", "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/usr/lib64/libssl.so.3.2.1", "usr/lib/libfoo.so"] {
+            assert!(in_scope(library), "{library}");
+        }
+        // A program's own folder, and what is not a library.
+        assert!(!in_scope("usr/lib/firefox/libxul.so"));
+        assert!(!in_scope("usr/lib/x86_64-linux-gnu/gio/modules/libdconfsettings.so"));
+        assert!(!in_scope("usr/lib/x86_64-linux-gnu/libc.a"));
+        assert!(!in_scope("usr/lib/x86_64-linux-gnu/crt1.o"));
         assert!(!in_scope("usr/lib/x86_64-linux-gnu/security/README"));
         assert!(!in_scope("usr/bin/sub/dir"));
     }
@@ -450,6 +469,16 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, PathBuf::from("/usr/bin/true"));
         assert_eq!(found[0].package.as_deref(), Some("coreutils"));
+    }
+
+    #[test]
+    fn a_replaced_library_is_called_one() {
+        let of = |path: &str| {
+            let mismatch = Mismatch { path: path.into(), package: Some("libc6".into()), actual: "00".into() };
+            mismatch_finding(&mismatch, Manager::Dpkg).issue.title
+        };
+        assert_eq!(of("/usr/lib/x86_64-linux-gnu/libc.so.6"), "System library differs from its package: /usr/lib/x86_64-linux-gnu/libc.so.6");
+        assert_eq!(of("/usr/bin/ls"), "System program differs from its package: /usr/bin/ls");
     }
 
     #[test]

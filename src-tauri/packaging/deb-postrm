@@ -5,5 +5,11 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if command -v apparmor_parser >/dev/null 2>&1 && [ -d /sys/kernel/security/apparmor ]; then
         apparmor_parser -R /etc/apparmor.d/usr.bin.grt-sentry 2>/dev/null || true
     fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+fi
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/grt-sentry /run/grt-sentry
 fi
 exit 0

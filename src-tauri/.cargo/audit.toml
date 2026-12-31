@@ -1,0 +1,7 @@
+# The advisories cargo-audit lets pass; deny.toml gives the reason for each.
+[advisories]
+ignore = ["RUSTSEC-2026-0543"]
+
+[output]
+deny = ["unsound", "yanked"]
+quiet = false

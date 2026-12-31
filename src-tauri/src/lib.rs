@@ -15,21 +15,31 @@ mod allowlist;
 mod audit;
 mod authlog;
 mod autostart;
+mod backdoors;
+mod capabilities;
 mod cli;
 mod config;
 mod content;
 mod dashboard;
+mod db;
 mod decoy;
 mod defender;
-mod extensions;
-mod folders;
-mod db;
+mod documents;
 mod evidence;
+mod extensions;
+mod firewall;
+mod folders;
 mod geoip;
+mod hardening;
 mod history;
 mod indicators;
 mod inspect;
 mod integrity;
+mod knownhashes;
+mod logrules;
+mod logtamper;
+mod mail;
+mod memory;
 mod netmon;
 mod packages;
 mod paths;
@@ -37,6 +47,7 @@ mod pcap;
 mod platform;
 mod privilege;
 mod processes;
+mod protections;
 mod quarantine;
 mod report;
 mod resolve;
@@ -45,11 +56,15 @@ mod rootkit;
 mod rules;
 mod scanner;
 mod schedule;
+mod sniffers;
 mod state;
-mod timeline;
 #[cfg(test)]
 mod testenv;
+mod timeline;
 mod updates;
+mod usb;
+mod vulns;
+mod watch;
 mod watcher;
 mod winevents;
 
@@ -153,10 +168,12 @@ async fn scan_file(state: State<'_, AppState>, path: String) -> Result<FileRepor
         let config = state.config.lock().unwrap();
         (config.api_key(), config.vt_interval_seconds, content::Limits::for_config(&config))
     };
-    // The user's own rules and indicators count here as in a scan.
+    // The user's own rules, indicators and known hashes count here as in a scan.
     limits.own_rules = indicators::load_rules().rules;
     let own_indicators = indicators::Indicators::load();
     limits.indicators = std::sync::Arc::new(own_indicators.clone());
+    let known = knownhashes::Known::open();
+    limits.known = known.clone();
 
     let inspect_path = target.clone();
     let mut report = tokio::task::spawn_blocking(move || content::inspect(&inspect_path, &limits))
@@ -164,6 +181,9 @@ async fn scan_file(state: State<'_, AppState>, path: String) -> Result<FileRepor
         .map_err(|e| format!("The file could not be inspected: {e}"))?;
     if let Some(note) = own_indicators.match_file(&path, &sha256) {
         report.hits.push(rules::indicator_hit(&note));
+    }
+    if let Some(list) = known.lookup(&sha256) {
+        report.hits.push(knownhashes::hit(&list));
     }
 
     let verdict = match (cached, api_key) {
@@ -210,7 +230,7 @@ async fn scan_file(state: State<'_, AppState>, path: String) -> Result<FileRepor
 
 // --- connections ----------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connection>, String> {
     let conn = state.db.lock().unwrap();
     netmon::snapshot(&conn, state.geo.as_ref())
@@ -268,6 +288,82 @@ async fn resolve_issue(
         });
     }
 
+    // The actions that may wait for an administrator's password run before
+    // the database is locked, and lock it only to record.
+    let privileged = match (&target, action.as_str()) {
+        (IssueTarget::Connection { ip, .. }, "block_ip") | (IssueTarget::LoginAttempts { ip, .. }, "block_ip") => {
+            Some(resolve::block_ip(&state.db, ip).map(|_| format!("{ip} is blocked.")))
+        }
+        (IssueTarget::Connection { ip, pid, .. }, "close_connection") => {
+            // The list on screen is a moment old, so the sockets are looked
+            // up again rather than remembered from the scan.
+            let connections = { netmon::snapshot(&state.db.lock().unwrap(), state.geo.as_ref())? };
+            let sockets = netmon::sockets_for(&connections, ip, *pid);
+            Some(
+                resolve::close_connections(&state.db, &sockets)
+                    .map(|n| format!("{n} {} closed.", if n == 1 { "connection" } else { "connections" })),
+            )
+        }
+        (IssueTarget::Connection { pid, process, .. }, "kill_process") => {
+            let pid = pid.ok_or_else(|| "That connection has no process to stop.".to_string())?;
+            Some(resolve::kill_process(&state.db, pid, process.as_deref()).map(|_| format!("Asked process {pid} to stop.")))
+        }
+        (IssueTarget::Process { pid, name }, "kill_process") => {
+            Some(resolve::kill_process(&state.db, *pid, Some(name)).map(|_| format!("Asked {name} (pid {pid}) to stop.")))
+        }
+        (IssueTarget::BlockProposal { .. }, "block_again") => {
+            let blocked = firewall::block_again(&state.db)?;
+            Some(Ok(format!("{blocked} {} blocked again.", if blocked == 1 { "address is" } else { "addresses are" })))
+        }
+        (IssueTarget::BlockProposal { ips }, "block_all") => {
+            let after = { state.config.lock().unwrap().auto_block_after };
+            let blocked = response::block_all_asking(&state.db, ips, after)?;
+            let ips = ips.clone();
+            dashboard::dismiss_where(&state, |t| matches!(t, IssueTarget::LoginAttempts { ip, .. } if ips.contains(ip)));
+            Some(Ok(format!(
+                "{blocked} {} blocked for {} hours.",
+                if blocked == 1 { "address" } else { "addresses" },
+                response::BLOCK_HOURS
+            )))
+        }
+        (IssueTarget::Informational, "read_sudoers") => {
+            let text = platform::sudoers_privileged()?;
+            let count = dashboard::add_findings(&state, audit::sudo_findings(&text));
+            Some(Ok(if count == 0 {
+                "The sudo rules were read: none gives root without a password.".to_string()
+            } else {
+                format!("The sudo rules were read: {count} thing(s) worth seeing were added to the list.")
+            }))
+        }
+        (IssueTarget::Informational, "read_authlog") => {
+            let (path, threshold) = {
+                let config = state.config.lock().unwrap();
+                (config.auth_log_path.clone(), config.failed_login_threshold)
+            };
+            let text = authlog::read_privileged(&path)?;
+            let mut found = authlog::findings_from_text(&text, threshold, db::now());
+            {
+                let conn = state.db.lock().unwrap();
+                if winevents::is_event_xml(&text) {
+                    found.extend(winevents::account_findings(&conn, &winevents::parse(&text, db::now()), db::now()));
+                }
+                response::mark_blocked(&conn, &mut found, db::now());
+            }
+            let count = dashboard::add_findings(&state, found);
+            Some(Ok(if count == 0 {
+                "The log was read: no repeated failures in the last 24 hours.".to_string()
+            } else {
+                format!("The log was read: {count} thing(s) worth seeing were added to the list.")
+            }))
+        }
+        _ => None,
+    };
+    if let Some(result) = privileged {
+        let message = result?;
+        dashboard::dismiss(&state, &issue_id);
+        return Ok(message);
+    }
+
     let conn = state.db.lock().unwrap();
 
     let message = match (&target, action.as_str()) {
@@ -292,30 +388,10 @@ async fn resolve_issue(
             format!("Put back at {restored}.")
         }
 
-        (IssueTarget::Connection { ip, .. }, "block_ip")
-        | (IssueTarget::LoginAttempts { ip, .. }, "block_ip") => {
-            resolve::block_ip(&conn, ip)?;
-            format!("{ip} is blocked.")
-        }
         (IssueTarget::Connection { ip, .. }, "trust") | (IssueTarget::LoginAttempts { ip, .. }, "trust") => {
             resolve::trust_ip(&conn, ip, note.as_deref())?;
             format!("{ip} will not be reported again.")
         }
-        (IssueTarget::Connection { ip, pid, .. }, "close_connection") => {
-            // The list on screen is a moment old, so the sockets are looked
-            // up again rather than remembered from the scan.
-            let connections = netmon::snapshot(&conn, state.geo.as_ref())?;
-            let sockets = netmon::sockets_for(&connections, ip, *pid);
-            let closed = resolve::close_connections(&conn, &sockets)?;
-            format!("{closed} {} closed.", if closed == 1 { "connection" } else { "connections" })
-        }
-
-        (IssueTarget::Connection { pid, process, .. }, "kill_process") => {
-            let pid = pid.ok_or_else(|| "That connection has no process to stop.".to_string())?;
-            resolve::kill_process(&conn, pid, process.as_deref())?;
-            format!("Asked process {pid} to stop.")
-        }
-
         (IssueTarget::Integrity { path, current_hash }, "update_baseline") => {
             integrity::accept_current(&conn, path, current_hash)?
         }
@@ -324,10 +400,6 @@ async fn resolve_issue(
             format!("{path} will not be reported again unless it changes.")
         }
 
-        (IssueTarget::Process { pid, name }, "kill_process") => {
-            resolve::kill_process(&conn, *pid, Some(name))?;
-            format!("Asked {name} (pid {pid}) to stop.")
-        }
         (IssueTarget::Baseline { kind, key, value }, "trust" | "update_baseline") => {
             resolve::accept_baseline(&conn, kind, key, value)?;
             "That is the new normal; it will not be reported again unless it changes.".to_string()
@@ -339,53 +411,6 @@ async fn resolve_issue(
         }
 
         (IssueTarget::Packages { names }, "list_packages") => names.join(", "),
-
-        (IssueTarget::BlockProposal { ips }, "block_all") => {
-            let after = { state.config.lock().unwrap().auto_block_after };
-            let blocked = response::block_all(&conn, ips, after)?;
-            let ips = ips.clone();
-            drop(conn);
-            dashboard::dismiss_where(&state, |t| matches!(t, IssueTarget::LoginAttempts { ip, .. } if ips.contains(ip)));
-            dashboard::dismiss(&state, &issue_id);
-            return Ok(format!(
-                "{blocked} {} blocked for {} hours.",
-                if blocked == 1 { "address" } else { "addresses" },
-                response::BLOCK_HOURS
-            ));
-        }
-
-        (IssueTarget::Informational, "read_sudoers") => {
-            let text = platform::sudoers_privileged()?;
-            let found = audit::sudo_findings(&text);
-            drop(conn);
-            let count = dashboard::add_findings(&state, found);
-            dashboard::dismiss(&state, &issue_id);
-            return Ok(if count == 0 {
-                "The sudo rules were read: none gives root without a password.".to_string()
-            } else {
-                format!("The sudo rules were read: {count} thing(s) worth seeing were added to the list.")
-            });
-        }
-
-        (IssueTarget::Informational, "read_authlog") => {
-            let path = { state.config.lock().unwrap().auth_log_path.clone() };
-            let text = authlog::read_privileged(&path)?;
-            let threshold = { state.config.lock().unwrap().failed_login_threshold };
-            let mut found = authlog::findings_from_text(&text, threshold, db::now());
-            if winevents::is_event_xml(&text) {
-                found.extend(winevents::account_findings(&conn, &winevents::parse(&text, db::now()), db::now()));
-            }
-            response::mark_blocked(&conn, &mut found, db::now());
-            drop(conn);
-
-            let count = dashboard::add_findings(&state, found);
-            dashboard::dismiss(&state, &issue_id);
-            return Ok(if count == 0 {
-                "The log was read: no repeated failures in the last 24 hours.".to_string()
-            } else {
-                format!("The log was read: {count} thing(s) worth seeing were added to the list.")
-            });
-        }
 
         (_, other) => return Err(format!("\"{other}\" cannot be done to this kind of issue.")),
     };
@@ -409,26 +434,32 @@ async fn close_connection(
     socket: netmon::SocketRef,
 ) -> Result<String, String> {
     let endpoint = socket.endpoint();
-    let conn = state.db.lock().unwrap();
-    resolve::close_connections(&conn, std::slice::from_ref(&socket))?;
+    resolve::close_connections(&state.db, std::slice::from_ref(&socket))?;
     Ok(format!("The connection to {endpoint} is closed."))
+}
+
+/// Blocks the address of a connection in the list, which need not have been reported.
+#[tauri::command]
+async fn block_address(state: State<'_, AppState>, ip: String) -> Result<String, String> {
+    resolve::block_ip(&state.db, &ip)?;
+    Ok(format!("{ip} is blocked."))
 }
 
 // --- quarantine -----------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_quarantine(state: State<'_, AppState>) -> Result<Vec<QuarantineEntry>, String> {
     let conn = state.db.lock().unwrap();
     quarantine::list(&conn)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_from_quarantine(state: State<'_, AppState>, id: String) -> Result<String, String> {
     let conn = state.db.lock().unwrap();
     quarantine::restore(&conn, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_from_quarantine(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let conn = state.db.lock().unwrap();
     quarantine::discard(&conn, &id)
@@ -436,31 +467,31 @@ fn delete_from_quarantine(state: State<'_, AppState>, id: String) -> Result<(), 
 
 // --- lists the interface shows --------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn trust_ip(state: State<'_, AppState>, ip: String, label: Option<String>) -> Result<(), String> {
     let conn = state.db.lock().unwrap();
     resolve::trust_ip(&conn, &ip, label.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn untrust_ip(state: State<'_, AppState>, ip: String) -> Result<(), String> {
     let conn = state.db.lock().unwrap();
     db::set_ip_trust(&conn, &ip, false, None)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_trusted_ips(state: State<'_, AppState>) -> Result<Vec<IpRecord>, String> {
     let conn = state.db.lock().unwrap();
     db::list_trusted_ips(&conn)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_allowlist(state: State<'_, AppState>) -> Result<Vec<AllowEntry>, String> {
     let conn = state.db.lock().unwrap();
     allowlist::list(&conn)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_from_allowlist(state: State<'_, AppState>, sha256: String) -> Result<(), String> {
     let conn = state.db.lock().unwrap();
     allowlist::remove(&conn, &sha256)
@@ -474,7 +505,7 @@ struct ActionLine {
     description: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_action_log(state: State<'_, AppState>, limit: Option<u32>) -> Result<Vec<ActionLine>, String> {
     let conn = state.db.lock().unwrap();
     Ok(actionlog::list(&conn, limit.unwrap_or(200))?
@@ -483,13 +514,14 @@ fn list_action_log(state: State<'_, AppState>, limit: Option<u32>) -> Result<Vec
         .collect())
 }
 
+/// Asynchronous because undoing a block may wait for a password, which on
+/// the main thread would freeze the window.
 #[tauri::command]
-fn revert_action(state: State<'_, AppState>, id: i64) -> Result<String, String> {
-    let conn = state.db.lock().unwrap();
-    resolve::revert(&conn, id)
+async fn revert_action(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    resolve::revert(&state.db, id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_autostart() -> Vec<autostart::AutostartEntry> {
     autostart::list()
 }
@@ -511,19 +543,19 @@ fn write_text(path: &str, text: &str) -> Result<String, String> {
     Ok(format!("Saved to {}.", path.display()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_scans(state: State<'_, AppState>, limit: Option<u32>) -> Result<Vec<ScanRecord>, String> {
     let conn = state.db.lock().unwrap();
     db::recent_scans(&conn, limit.unwrap_or(50).clamp(1, 500))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_report(state: State<'_, AppState>, scan_id: Option<i64>) -> Result<String, String> {
     let conn = state.db.lock().unwrap();
     report::scan_text(&conn, scan_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_report(state: State<'_, AppState>, scan_id: Option<i64>, path: String) -> Result<String, String> {
     let text = {
         let conn = state.db.lock().unwrap();
@@ -532,13 +564,13 @@ fn export_report(state: State<'_, AppState>, scan_id: Option<i64>, path: String)
     write_text(&path, &text)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn compare_scans(state: State<'_, AppState>, older: Option<i64>, newer: Option<i64>) -> Result<report::Comparison, String> {
     let conn = state.db.lock().unwrap();
     report::comparison(&conn, older, newer)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_comparison(
     state: State<'_, AppState>,
     older: Option<i64>,
@@ -580,11 +612,58 @@ async fn inspect_quarantined(state: State<'_, AppState>, id: String) -> Result<i
     let mut limits = { content::Limits::for_config(&state.config.lock().unwrap()) };
     limits.own_rules = indicators::load_rules().rules;
     limits.indicators = std::sync::Arc::new(indicators::Indicators::load());
+    limits.known = knownhashes::Known::open();
     tokio::task::spawn_blocking(move || {
         quarantine::with_readable(&entry, |path| inspect::inspect(path, &entry.original_path, &limits))?
     })
     .await
     .map_err(|e| format!("The file could not be inspected: {e}"))?
+}
+
+/// Imports a list of known malware hashes from a file the user chose.
+#[tauri::command]
+async fn import_hash_list(path: String, name: Option<String>) -> Result<String, String> {
+    let file = chosen_path(&path)?;
+    let name = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let count = tokio::task::spawn_blocking(move || knownhashes::import(&file, &name))
+        .await
+        .map_err(|e| format!("The list could not be imported: {e}"))??;
+    Ok(format!("{count} hashes imported. Every scan from now on compares files with them."))
+}
+
+#[tauri::command(async)]
+fn list_hash_lists() -> Result<Vec<knownhashes::List>, String> {
+    knownhashes::lists()
+}
+
+#[tauri::command(async)]
+fn remove_hash_list(id: i64) -> Result<(), String> {
+    knownhashes::remove(id)
+}
+
+/// Imports security advisories in the OSV format from a file the user chose.
+#[tauri::command]
+async fn import_vuln_list(path: String, name: Option<String>) -> Result<String, String> {
+    let file = chosen_path(&path)?;
+    let name = name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let count = tokio::task::spawn_blocking(move || vulns::import(&file, &name))
+        .await
+        .map_err(|e| format!("The advisories could not be imported: {e}"))??;
+    Ok(format!("{count} fixed vulnerabilities imported. Every scan from now on compares the installed packages with them."))
+}
+
+#[tauri::command(async)]
+fn list_vuln_lists() -> Result<Vec<vulns::List>, String> {
+    vulns::lists()
+}
+
+#[tauri::command(async)]
+fn remove_vuln_list(id: i64) -> Result<(), String> {
+    vulns::remove(id)
 }
 
 #[derive(Serialize)]
@@ -652,15 +731,45 @@ struct SystemInfo {
     watched_folders: Vec<String>,
     /// The port the decoy listens on, when it does.
     decoy_listening: Option<u16>,
+    background_watch: WatchStatus,
+    protections: Vec<protections::Protection>,
 }
 
-#[tauri::command]
+/// Whether the background watch is set to start, and whether it runs now.
+#[derive(Serialize)]
+struct WatchStatus {
+    enabled: bool,
+    running: bool,
+}
+
+fn watch_status() -> WatchStatus {
+    let (enabled, running) = watch::status();
+    WatchStatus { enabled, running }
+}
+
+#[tauri::command(async)]
 fn system_info(
     state: State<'_, AppState>,
     watcher_state: State<'_, WatcherState>,
     decoy_state: State<'_, DecoyState>,
 ) -> SystemInfo {
     let conn = state.db.lock().unwrap();
+    let watch = watch_status();
+    let schedule = schedule::status();
+    let decoy = decoy_state.0.lock().unwrap().as_ref().map(|d| d.port);
+    let firewall = platform::firewall_ready();
+    let firewall_status = platform::firewall_status();
+    let protections = protections::list(&protections::Facts {
+        confinement: platform::confinement(),
+        confined: platform::confined(),
+        virustotal_key: state.config.lock().unwrap().api_key().is_some(),
+        watch_enabled: watch.enabled,
+        watch_running: watch.running,
+        schedule_enabled: schedule.enabled,
+        firewall: firewall_status,
+        elevated: platform::is_elevated(),
+        decoy,
+    });
     SystemInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         system: platform::SYSTEM_NAME.to_string(),
@@ -669,7 +778,7 @@ fn system_info(
         elevation_available: platform::elevation_available(),
         elevation_note: platform::elevation_note().to_string(),
         elevated: platform::is_elevated(),
-        firewall_available: platform::firewall_ready(),
+        firewall_available: firewall,
         firewall_note: platform::firewall_note().to_string(),
         database_path: paths::database_path().to_string_lossy().into_owned(),
         config_path: paths::config_path().to_string_lossy().into_owned(),
@@ -684,7 +793,7 @@ fn system_info(
         quarantined_files: db::list_quarantine(&conn).map(|q| q.len()).unwrap_or(0),
         confinement: platform::confinement(),
         recent_scans: db::recent_scans(&conn, 10).unwrap_or_default(),
-        schedule: schedule::status(),
+        schedule,
         watched_folders: watcher_state
             .0
             .lock()
@@ -692,11 +801,23 @@ fn system_info(
             .as_ref()
             .map(|w| w.watching.clone())
             .unwrap_or_default(),
-        decoy_listening: decoy_state.0.lock().unwrap().as_ref().map(|d| d.port),
+        decoy_listening: decoy,
+        background_watch: watch,
+        protections,
     }
 }
 
+/// Turns the background watch on or off. It is a service of its own, so the
+/// choice lives in the service manager, not in the settings file.
 #[tauri::command]
+async fn set_background_watch(enabled: bool) -> Result<WatchStatus, String> {
+    tokio::task::spawn_blocking(move || if enabled { watch::enable() } else { watch::disable() })
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(watch_status())
+}
+
+#[tauri::command(async)]
 fn set_schedule(enabled: bool, frequency: Option<String>) -> Result<schedule::ScheduleStatus, String> {
     if enabled {
         schedule::install(frequency.as_deref().unwrap_or("daily"))?;
@@ -732,7 +853,7 @@ fn set_watcher(
     };
 
     let emitter = app.clone();
-    let started = watcher::start(&paths, deep, move |path| {
+    let started = watcher::start(&paths, deep, watcher::DEBOUNCE, move |path| {
         let _ = emitter.emit("file-appeared", path);
     })?;
     *slot = Some(started);
@@ -846,6 +967,7 @@ pub fn run() {
             scan_file,
             list_connections,
             close_connection,
+            block_address,
             resolve_issue,
             list_quarantine,
             restore_from_quarantine,
@@ -867,10 +989,17 @@ pub fn run() {
             export_quarantine_evidence,
             inspect_quarantined,
             read_capture,
+            import_hash_list,
+            list_hash_lists,
+            remove_hash_list,
+            import_vuln_list,
+            list_vuln_lists,
+            remove_vuln_list,
             get_config,
             set_config,
             system_info,
             set_schedule,
+            set_background_watch,
             set_watcher,
             set_decoy,
         ])

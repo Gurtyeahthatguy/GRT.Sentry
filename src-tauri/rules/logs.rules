@@ -1,0 +1,97 @@
+# Rules over the system's log lines, read since the last scan.
+#
+# A rule starts with "### id" and has these fields:
+#   severity  info, warning or critical
+#   title     what the person reads; $1 is the first group of the pattern
+#   detail    one or two sentences on why it matters
+#   pattern   a regular expression, matched against each whole line
+#   count     how many matching lines it takes, 1 when absent
+#   new       a group whose value is reported once, the first time it is seen;
+#             what is there at the first scan is taken as given
+#   sample    a line it must match, and lookalike one it must not, for the tests
+#   lookalike
+# The same format works for a file of one's own, log-rules.txt in the rules
+# folder of the configuration.
+
+### sudo_to_root_shell
+severity: warning
+title: $1 opened a root shell with sudo
+detail: A shell as root can do anything without leaving a sudo line per command. People do this to work, and so does someone who got hold of the password.
+pattern: sudo(?:\[\d+\])?:\s+(\S+) : .*COMMAND=(?:/usr)?/bin/(?:ba|z|da|k|tc|c|fi)?sh(?:\s+-[il]+)?\s*$
+sample: 2026-12-22T10:00:00+0100 host sudo[4242]:    alice : TTY=pts/1 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/bash
+lookalike: 2026-12-22T10:00:00+0100 host sudo[4242]:    alice : TTY=pts/1 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt upgrade
+
+### service_enabled_with_sudo
+severity: warning
+title: A service was set to start with the system: $2
+detail: Someone ran systemctl enable as root. A new service is the commonest way to stay on a Linux machine after a break-in.
+pattern: sudo(?:\[\d+\])?:\s+(\S+) : .*COMMAND=\S*systemctl\s+(?:--now\s+)?(?:enable|link)\s+(?:--now\s+)?(\S+)
+sample: 2026-12-22T10:00:00+0100 host sudo[1]:    ann : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/systemctl enable --now update-helper.service
+lookalike: 2026-12-22T10:00:00+0100 host sudo[1]:    ann : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/systemctl status ssh
+
+### ssh_login_with_a_new_key
+severity: warning
+title: $1 logged in over SSH with a key not seen before
+detail: The key's fingerprint is $3, from $2. A key added to authorized_keys is how an intruder comes back without a password.
+pattern: sshd(?:-session)?\[\d+\]: Accepted publickey for (\S+) from (\S+) port \d+ ssh2: \S+ (SHA256:\S+)
+new: 3
+sample: 2026-12-22T10:00:00+0100 host sshd[901]: Accepted publickey for root from 203.0.113.7 port 50122 ssh2: ED25519 SHA256:Zq0dWm3Ff6y2c8b4Hl1tq0v9r6nL2Xk3oP7sA1bC2dE
+lookalike: 2026-12-22T10:00:00+0100 host sshd[901]: Failed publickey for root from 203.0.113.7 port 50122 ssh2: ED25519 SHA256:Zq0dWm3Ff6y2c8b4Hl1tq0v9r6nL2Xk3oP7sA1bC2dE
+
+### root_logged_in_with_a_password_over_ssh
+severity: warning
+title: root logged in over SSH with a password, from $1
+detail: A root password that works over the network is what password-guessing attacks look for.
+pattern: sshd(?:-session)?\[\d+\]: Accepted (?:password|keyboard-interactive/pam) for root from (\S+)
+sample: 2026-12-22T10:00:00+0100 host sshd[77]: Accepted password for root from 198.51.100.4 port 4022 ssh2
+lookalike: 2026-12-22T10:00:00+0100 host sshd[77]: Accepted password for ann from 198.51.100.4 port 4022 ssh2
+
+### program_crashes_in_a_burst
+severity: warning
+title: Programs crashed $count times since the last scan
+detail: A burst of segmentation faults is what an exploit trying addresses one after another leaves behind. A faulty program after an update does it too.
+pattern: kernel: .*\bsegfault at [0-9a-f]+ ip
+count: 20
+sample: 2026-12-22T10:00:00+0100 host kernel: httpd[3141]: segfault at 41414141 ip 0000000041414141 sp 00007ffd error 14 in libc.so.6
+lookalike: 2026-12-22T10:00:00+0100 host kernel: usb 1-1: new high-speed USB device number 3 using xhci_hcd
+
+### unsigned_kernel_module_loaded
+severity: warning
+title: A kernel module without a valid signature was loaded: $1
+detail: Code in the kernel sees and changes everything. Drivers built on the machine, such as NVIDIA's or VirtualBox's, are unsigned too; anything else is a question.
+pattern: kernel: (\S+): (?:module verification failed: signature and/or required key missing|loading out-of-tree module taints kernel)
+new: 1
+sample: 2026-12-22T10:00:00+0100 host kernel: diamorphine: module verification failed: signature and/or required key missing - tainting kernel
+lookalike: 2026-12-22T10:00:00+0100 host kernel: Loading compiled-in X.509 certificates
+
+### account_created
+severity: warning
+title: A new account was created: $1
+detail: An account nobody asked for is a way back in.
+pattern: useradd\[\d+\]: new user: name=([^,\s]+)
+sample: 2026-12-22T10:00:00+0100 host useradd[555]: new user: name=sysadm, UID=0, GID=0, home=/root, shell=/bin/bash, from=/dev/pts/2
+lookalike: 2026-12-22T10:00:00+0100 host useradd[555]: new group: name=docker, GID=999
+
+### root_password_changed
+severity: warning
+title: The root password was changed
+detail: If nobody here changed it, someone with root already did.
+pattern: (?:passwd|chpasswd)\[\d+\]: (?:pam_unix\(\S+\): )?password changed for root
+sample: 2026-12-22T10:00:00+0100 host passwd[812]: pam_unix(passwd:chauthtok): password changed for root
+lookalike: 2026-12-22T10:00:00+0100 host passwd[812]: pam_unix(passwd:chauthtok): password changed for ann
+
+### audit_rules_removed
+severity: warning
+title: The audit rules were deleted
+detail: Removing every audit rule turns off the record of what happens, which is a step in covering tracks.
+pattern: auditctl.*-D\b|audit:.*op=remove_rule|audit: type=1305 .*audit_enabled=0
+sample: 2026-12-22T10:00:00+0100 host kernel: audit: type=1305 audit(1703239200.000:5): op=set audit_enabled=0 old=1 auid=1000 ses=2 res=1
+lookalike: 2026-12-22T10:00:00+0100 host kernel: audit: type=1305 audit(1703239200.000:5): op=set audit_enabled=1 old=1 auid=1000 ses=2 res=1
+
+### history_or_logs_cleared
+severity: warning
+title: A log was emptied by hand
+detail: The journal records a rotation and a vacuum; a log emptied with sudo is someone removing what it said.
+pattern: sudo(?:\[\d+\])?:\s+\S+ : .*COMMAND=\S*(?:(?:truncate|shred)\s.*(?:/var/log/|\.bash_history)|journalctl\s.*--(?:vacuum-time|vacuum-size|rotate))
+sample: 2026-12-22T10:00:00+0100 host sudo[1]:    ann : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/truncate -s 0 /var/log/auth.log
+lookalike: 2026-12-22T10:00:00+0100 host sudo[1]:    ann : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/tail /var/log/auth.log

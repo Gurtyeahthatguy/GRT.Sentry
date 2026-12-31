@@ -1,0 +1,45 @@
+# Known vulnerabilities, licences and sources of every Rust and npm dependency; src-tauri/deny.toml says what passes.
+# Runs on every push, every Monday for advisories published since, and before every release.
+
+name: audit
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Tools, at fixed versions
+        run: cargo install --locked cargo-deny@0.22.3 cargo-audit@0.22.2
+
+      - name: cargo-deny
+        working-directory: src-tauri
+        run: cargo deny check
+
+      # Unsound and yanked crates fail; src-tauri/.cargo/audit.toml names the exceptions, deny.toml says why.
+      - name: cargo-audit
+        working-directory: src-tauri
+        run: cargo audit
+
+      - name: npm audit
+        run: npm audit --audit-level=low

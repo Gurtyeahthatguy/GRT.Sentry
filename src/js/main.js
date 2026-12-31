@@ -27,7 +27,10 @@ function applyTheme(theme) {
 
 function selectTab(name) {
   for (const tab of document.querySelectorAll(".tab")) {
-    tab.classList.toggle("is-active", tab.dataset.tab === name);
+    const chosen = tab.dataset.tab === name;
+    tab.classList.toggle("is-active", chosen);
+    tab.setAttribute("aria-selected", String(chosen));
+    tab.tabIndex = chosen ? 0 : -1;
   }
   for (const panel of document.querySelectorAll(".panel")) {
     panel.classList.toggle("is-active", panel.id === `panel-${name}`);
@@ -40,6 +43,19 @@ function initTabs() {
   document.getElementById("tabs").addEventListener("click", (event) => {
     const tab = event.target.closest(".tab");
     if (tab) selectTab(tab.dataset.tab);
+  });
+
+  // The arrow keys move between tabs, as a screen reader expects of a tab list.
+  document.getElementById("tabs").addEventListener("keydown", (event) => {
+    const tabs = [...document.querySelectorAll(".tab")];
+    const at = tabs.indexOf(document.activeElement);
+    if (at === -1) return;
+    const next = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    const tab = tabs[(next + tabs.length) % tabs.length];
+    selectTab(tab.dataset.tab);
+    tab.focus();
   });
 
   // Ctrl+1 to Ctrl+5 change tab.

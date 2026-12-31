@@ -22,6 +22,8 @@ DESKTOP="$APP_DIR/org.grt.sentry.desktop"
 if [[ "${1:-}" == "--remove" ]]; then
   rm -f "$BIN_DIR/grt-sentry" "$DESKTOP"
   rm -f "$ICON_DIR"/*/apps/grt-sentry.png
+  # An index that still lists the icons just removed hides the ones a package installs.
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -f -t "$ICON_DIR" 2>/dev/null || true
   systemctl --user disable --now grt-sentry-scan.timer 2>/dev/null
   rm -f "$HOME/.config/systemd/user/grt-sentry-scan."{timer,service}
   systemctl --user daemon-reload 2>/dev/null
@@ -30,6 +32,10 @@ if [[ "${1:-}" == "--remove" ]]; then
 
   echo "Removed, including the scheduled scan."
   echo
+  if [[ -x /usr/bin/grt-sentry ]]; then
+    echo "The installed package stays, with its database, quarantine, configuration and firewall table."
+    exit 0
+  fi
   echo "Left in place:"
   echo "  database and quarantine  $DATA_DIR"
   echo "  configuration            ${XDG_CONFIG_HOME:-$HOME/.config}/grt-sentry"
@@ -95,7 +101,7 @@ echo "  launcher  $DESKTOP"
 echo
 echo "Two optional steps, both explained in the README:"
 echo "  a VirusTotal key, in Settings, to check files against the engines"
-echo "  sudo ./scripts/setup-nftables.sh, to make \"Block address\" work"
+echo "  nftables, for \"Block address\"; a restart empties it, and the next scan offers to block again"
 echo
 echo "To undo: $0 --remove"
 

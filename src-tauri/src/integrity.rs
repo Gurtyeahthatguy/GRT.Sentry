@@ -79,6 +79,18 @@ pub fn findings(conn: &Connection, patterns: &[String]) -> Vec<Finding> {
             }
             _ => {}
         }
+
+        // Permissions, owner and extended attributes, kept apart from the
+        // hash so baselines recorded before them stay valid.
+        if let Some(now) = crate::platform::file_attributes(&path) {
+            match db::baseline_value(conn, ATTRIBUTES, &display) {
+                None => {
+                    let _ = db::set_baseline_value(conn, ATTRIBUTES, &display, &now);
+                }
+                Some(was) if was != now => findings.push(changed_attributes_finding(&display, &was, &now)),
+                _ => {}
+            }
+        }
     }
 
     // This file forces a library into every program that starts, and has
@@ -103,6 +115,29 @@ pub fn findings(conn: &Connection, patterns: &[String]) -> Vec<Finding> {
     }
 
     findings
+}
+
+const ATTRIBUTES: &str = "integrity-attributes";
+/// Marks an accepted change of attributes rather than of contents.
+const ATTRIBUTES_PREFIX: &str = "attrs:";
+
+fn changed_attributes_finding(path: &str, was: &str, now: &str) -> Finding {
+    Finding::new(
+        Issue {
+            kind: IssueKind::IntegrityChanged,
+            severity: Severity::Warning,
+            title: format!("Permissions or owner changed: {path}"),
+            location: path.to_string(),
+            detail: Some(format!(
+                "The contents may be the same, but who may read and change {path} is not.\n\nBefore: {was}\nNow: {now}\n\n\
+                 A file anyone may write, or a new owner, lets someone change it later without being root. \
+                 An update rarely changes these."
+            )),
+            actions: vec![Action::new("update_baseline", "This was expected", false), Action::ignore()],
+            ..Default::default()
+        },
+        IssueTarget::Integrity { path: path.to_string(), current_hash: format!("{ATTRIBUTES_PREFIX}{now}") },
+    )
 }
 
 fn changed_file_finding(path: &str, current_hash: &str) -> Finding {
@@ -177,6 +212,11 @@ fn preload_finding() -> Option<Finding> {
 /// What is accepted is what the user saw. A file that changed again since is
 /// not accepted in passing: the next scan reports the newer change.
 pub fn accept_current(conn: &Connection, path: &str, current_hash: &str) -> Result<String, String> {
+    if let Some(attributes) = current_hash.strip_prefix(ATTRIBUTES_PREFIX) {
+        db::set_baseline_value(conn, ATTRIBUTES, path, attributes)?;
+        actionlog::record(conn, actionlog::kind::UPDATE_BASELINE, path, Some("permissions confirmed by the user"), false);
+        return Ok(format!("The current permissions of {path} are the new reference."));
+    }
     if current_hash.is_empty() {
         if Path::new(path).exists() {
             return Err(format!("{path} is back since the scan. Scan again to see whether it changed."));
@@ -199,6 +239,29 @@ pub fn accept_current(conn: &Connection, path: &str, current_hash: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_permission_change_is_reported_and_can_be_accepted() {
+        use std::os::unix::fs::PermissionsExt;
+        let conn = db::open_memory();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sudoers");
+        std::fs::write(&file, "root ALL=(ALL) ALL\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let patterns = vec![file.to_string_lossy().into_owned()];
+        findings(&conn, &patterns);
+        assert!(findings(&conn, &patterns).is_empty());
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let found = findings(&conn, &patterns);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].issue.title.starts_with("Permissions or owner changed"));
+        assert!(found[0].issue.detail.as_deref().unwrap().contains("Before: mode 0440"), "{:?}", found[0].issue.detail);
+        let IssueTarget::Integrity { current_hash, .. } = &found[0].target else { panic!() };
+        accept_current(&conn, &file.to_string_lossy(), current_hash).unwrap();
+        assert!(findings(&conn, &patterns).is_empty());
+    }
 
     #[test]
     fn a_directory_pattern_becomes_the_files_inside_it() {

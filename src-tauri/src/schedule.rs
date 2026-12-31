@@ -20,14 +20,16 @@ pub fn install(frequency: &str) -> Result<(), String> {
         return Err("The schedule can be hourly, daily or weekly.".to_string());
     }
 
-    // An AppImage runs from a mount that is gone once it exits, so the
-    // scheduler is given the AppImage itself.
-    let executable = match std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
-        Some(image) => std::path::PathBuf::from(image),
-        None => std::env::current_exe().map_err(|e| format!("Cannot determine this program's own path: {e}"))?,
-    };
+    platform::schedule_install(frequency, &own_executable()?)
+}
 
-    platform::schedule_install(frequency, &executable)
+/// The program a scheduler should start. An AppImage runs from a mount that
+/// is gone once it exits, so the scheduler is given the AppImage itself.
+pub fn own_executable() -> Result<std::path::PathBuf, String> {
+    match std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
+        Some(image) => Ok(std::path::PathBuf::from(image)),
+        None => std::env::current_exe().map_err(|e| format!("Cannot determine this program's own path: {e}")),
+    }
 }
 
 pub fn remove() -> Result<(), String> {

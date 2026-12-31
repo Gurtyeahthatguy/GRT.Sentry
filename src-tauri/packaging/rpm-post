@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Starts the service that keeps blocks across restarts, on install and on upgrade.
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable grt-sentry-firewall.service >/dev/null 2>&1 || true
+    systemctl restart grt-sentry-firewall.service >/dev/null 2>&1 || true
+fi
+exit 0

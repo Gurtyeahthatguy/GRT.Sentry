@@ -1,6 +1,6 @@
 [package]
 name = "grt-sentry"
-version = "0.5.0"
+version = "1.0.0"
 description = "Local security scanner: checks files, connections and system state on demand"
 authors = ["GRT Project"]
 license = "MIT"
@@ -19,12 +19,16 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Finding words in a program for its capabilities; already in the tree through regex.
+memchr = "2"
+# The log rules' patterns; already in the tree.
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 
 sha2 = "0.10"
 # `bundled` compiles SQLite into the binary.
-rusqlite = { version = "0.32", features = ["bundled"] }
-maxminddb = "0.24"
+rusqlite = { version = "0.44", features = ["bundled"] }
+maxminddb = "0.34"
 walkdir = "2"
 uuid = { version = "1", features = ["v4"] }
 notify = "6"
@@ -39,6 +43,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 sevenz-rust2 = { version = "0.24", default-features = false }
+# The .xz container; already in the tree through 7z, which has the same compression inside.
+lzma-rust2 = { version = "0.23", default-features = false, features = ["std", "xz"] }
 
 # dpkg records MD5, so the package check needs it.
 md-5 = "0.10"
@@ -72,7 +78,9 @@ features = [
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_Security_WinTrust",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Memory",
   "Win32_System_Threading",
 ]
 
@@ -85,6 +93,8 @@ features = ["Data_Xml_Dom", "UI_Notifications"]
 tempfile = "3"
 # Writing 7z archives, for the tests that open them.
 sevenz-rust2 = { version = "0.24", default-features = false, features = ["compress"] }
+# And .xz files.
+lzma-rust2 = { version = "0.23", default-features = false, features = ["std", "xz", "encoder"] }
 # `test-util` gives the tests a clock they can fast-forward.
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 

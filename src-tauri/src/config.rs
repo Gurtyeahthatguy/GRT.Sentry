@@ -31,7 +31,7 @@ pub struct Config {
     /// CACHEDIR.TAG, which build tools leave in their output, is skipped too.
     pub skip_folders: Vec<String>,
 
-    /// Compare system programs with what their packages installed.
+    /// Compare system programs and libraries with what their packages installed.
     pub check_packages: bool,
 
     /// Look for rootkits, privileged files, changed system folders and weak

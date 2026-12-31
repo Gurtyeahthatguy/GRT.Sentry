@@ -10,6 +10,7 @@ import {
   errorText,
   formatCount,
   formatSize,
+  nameButtons,
   timeAgo,
   toast,
 } from "./ui.js";
@@ -157,6 +158,7 @@ function showProgress(progress) {
 
   const percent = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
   nodes.progressFill.style.width = `${percent}%`;
+  nodes.progressFill.parentElement.setAttribute("aria-valuenow", String(Math.round(percent)));
 
   const phase = {
     collecting: "Looking for files",
@@ -237,11 +239,15 @@ function history(issue) {
   return el("span", "badge", `seen in ${issue.times_seen} scans, ${since}`);
 }
 
+const SEVERITY_WORDS = { critical: "Critical", warning: "Warning", info: "Information" };
+
 function renderIssue(issue) {
-  const card = el("div", `issue is-${issue.severity}${issue.set_aside ? " is-aside" : ""}`);
-  const title = el("div", "issue-title", issue.title);
+  const card = el("article", `issue is-${issue.severity}${issue.set_aside ? " is-aside" : ""}`);
+  const title = el("h3", "issue-title", issue.title);
+  // The colour of the border says the severity to the eye; this says it to a screen reader.
+  title.prepend(el("span", "visually-hidden", `${SEVERITY_WORDS[issue.severity] || issue.severity}: `));
   const seen = history(issue);
-  if (seen) title.append(seen);
+  if (seen) title.append(" ", seen);
   card.append(title);
   card.append(el("div", "issue-location", issue.location));
   if (issue.detail) card.append(el("div", "issue-detail", issue.detail));
@@ -262,6 +268,7 @@ function renderIssue(issue) {
     actions.append(button("Save as evidence…", () => saveEvidence(issue)));
   }
 
+  nameButtons(actions, issue.title);
   card.append(actions, result);
   return card;
 }

@@ -45,6 +45,7 @@ pub fn fingerprint(issue: &Issue, target: &IssueTarget) -> String {
         }
         IssueTarget::LoginAttempts { ip, .. } => ip.clone(),
         IssueTarget::Informational => format!("{}|{}", issue.location, without_digits(&issue.title)),
+        IssueTarget::Noted { key } => format!("{}|{key}", issue.location),
     };
     let digest = Sha256::digest(format!("{}|{what}", kind_name(issue)).as_bytes());
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()

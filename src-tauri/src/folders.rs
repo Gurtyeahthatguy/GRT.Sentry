@@ -9,6 +9,9 @@
 //! as root, every file is recorded on the first scan. A later change is quiet
 //! when it is the package's own version of a configuration file, as after an
 //! update, and reported otherwise.
+//!
+//! `/dev` holds devices, folders and links, so an ordinary file in it is
+//! reported by its name, without being read.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -40,6 +43,10 @@ const CONFIG_DIRS: &[&str] = &[
 
 /// Single files with the same weight.
 const CONFIG_FILES: &[&str] = &["/etc/rc.local", "/etc/ld.so.conf", "/etc/environment", "/etc/apt/sources.list"];
+
+/// Where the kernel keeps devices, and the folder in it that programs share memory through.
+const DEVICES: &str = "/dev";
+const SHARED_MEMORY: &str = "/dev/shm";
 
 /// Where a link may point without it being strange.
 const LINK_TARGETS: &[&str] = &["/usr/", "/etc/", "/opt/", "/snap/", "/var/lib/", "/bin/", "/sbin/", "/lib"];
@@ -105,7 +112,47 @@ pub fn findings(conn: &Connection) -> Vec<Finding> {
     let conffiles = platform::package_conffiles();
 
     let digest = |path: &str| scanner::hash_file(Path::new(path)).ok();
-    judge_all(conn, &programs, &local, &config, owned.as_ref(), &conffiles, &digest)
+    let mut findings = judge_all(conn, &programs, &local, &config, owned.as_ref(), &conffiles, &digest);
+    // On Windows /dev would be C:\dev, a folder like any other.
+    if !cfg!(windows) {
+        findings.extend(device_findings(conn, &plain_files(Path::new(DEVICES), Path::new(SHARED_MEMORY))));
+    }
+    findings
+}
+
+/// Ordinary files under a folder, with their size and time, leaving out `shared` and anything mounted inside.
+fn plain_files(root: &Path, shared: &Path) -> Vec<(String, String)> {
+    walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(|e| e.path() != shared)
+        .flatten()
+        .filter_map(|e| {
+            // Asked of the file itself: in a container the listing shows the empty file a device is mounted on.
+            let meta = std::fs::symlink_metadata(e.path()).ok().filter(|m| m.is_file())?;
+            let changed = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Some((e.path().to_string_lossy().into_owned(), format!("{} bytes, {changed}", meta.len())))
+        })
+        .collect()
+}
+
+fn device_findings(conn: &Connection, files: &[(String, String)]) -> Vec<Finding> {
+    files
+        .iter()
+        .filter(|(path, value)| db::baseline_value(conn, KIND, path).as_deref() != Some(value))
+        .map(|(path, value)| {
+            finding(
+                Severity::Warning,
+                format!("An ordinary file among the devices: {path}"),
+                format!(
+                    "{path} is a file in a folder that holds only devices, links and folders. Few people look there, so rootkits have long kept their settings and stolen passwords in it. The folder is emptied at every restart, so something running now put it there.\n\nSee what it is and which program has it open:\n\n    sudo file {path}\n    sudo fuser -v {path}"
+                ),
+                path,
+                value.clone(),
+            )
+        })
+        .collect()
 }
 
 /// Everything that does not touch the filesystem's real folders, so a test
@@ -300,6 +347,39 @@ mod tests {
         // Replaced again: new contents, reported again.
         let changed = hashes(&[("/usr/bin/ls", "aa"), ("/usr/bin/.sshd", "cc")]);
         assert_eq!(judge_all(&conn, &programs, &[], &[], Some(&owned), &HashMap::new(), &changed).len(), 1);
+    }
+
+    #[test]
+    fn a_file_among_the_devices_is_reported_until_accepted_and_shared_memory_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("bus/usb")).unwrap();
+        std::fs::create_dir_all(root.join("shm")).unwrap();
+        std::fs::write(root.join("bus/usb/.x"), b"hidden").unwrap();
+        std::fs::write(root.join("shm/pulse-shm-1"), b"sound").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/proc/self/fd", root.join("fd")).unwrap();
+
+        let files = plain_files(root, &root.join("shm"));
+        assert_eq!(files.len(), 1, "{files:?}");
+
+        let conn = crate::db::open_memory();
+        let found = device_findings(&conn, &files);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].issue.severity, Severity::Warning);
+        let IssueTarget::Baseline { kind, key, value } = &found[0].target else { panic!() };
+        crate::resolve::accept_baseline(&conn, kind, key, value).unwrap();
+        assert!(device_findings(&conn, &files).is_empty());
+
+        // Written again: another size, reported again.
+        std::fs::write(root.join("bus/usb/.x"), b"hidden and longer").unwrap();
+        assert_eq!(device_findings(&conn, &plain_files(root, &root.join("shm"))).len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_missing_device_folder_is_no_finding() {
+        assert!(plain_files(Path::new("/dev/grt-not-there"), Path::new(SHARED_MEMORY)).is_empty());
     }
 
     #[test]

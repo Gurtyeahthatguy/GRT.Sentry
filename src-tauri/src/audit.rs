@@ -79,6 +79,22 @@ pub fn ssh_findings(config: &str, listening: bool) -> Vec<Finding> {
             "PermitRootLogin is yes. Guessing root's password is then all it takes, and root is the one name every attacker tries first. prohibit-password keeps key logins working; no is safer still.",
         ));
     }
+    if yes(ssh_option(config, "PermitUserEnvironment")) {
+        out.push(weak(
+            Severity::Warning,
+            "SSH lets users set the environment of their login",
+            "/etc/ssh/sshd_config",
+            "PermitUserEnvironment is yes, so ~/.ssh/environment can set LD_PRELOAD and the like before the login shell starts, which slips past restrictions on what a key may run. The default is no.",
+        ));
+    }
+    if ssh_option(config, "StrictModes").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+        out.push(weak(
+            Severity::Warning,
+            "SSH accepts keys from files others can change",
+            "/etc/ssh/sshd_config",
+            "StrictModes is no, so sshd trusts an authorized_keys file even when other users may write to it or to the folder it is in, and they can add a key of their own. The default is yes.",
+        ));
+    }
     if listening && !ssh_option(config, "PasswordAuthentication").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
         out.push(weak(
             Severity::Info,
@@ -98,6 +114,9 @@ pub fn sudo_findings(text: &str) -> Vec<Finding> {
     for raw in joined.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('@') || (line.starts_with("Defaults") && !line.contains("!authenticate")) {
+            if line.starts_with("Defaults") {
+                out.extend(sudo_defaults(line));
+            }
             continue;
         }
         let who = line.split_whitespace().next().unwrap_or("");
@@ -131,6 +150,46 @@ pub fn sudo_findings(text: &str) -> Vec<Finding> {
                     "This rule allows {} without a password: {line}\n\nEach of those can be asked to start a shell, so the rule gives full root, not just those commands.",
                     escalating.join(", ")
                 ),
+            ));
+        }
+        if !everything {
+            for program in commands.split(',').filter_map(|c| c.split_whitespace().next()).filter(|p| p.starts_with('/')) {
+                if let Some(why) = crate::hardening::changeable(program) {
+                    out.push(weak(
+                        Severity::Critical,
+                        &format!("{who} runs {program} as root, and it can be changed"),
+                        "/etc/sudoers",
+                        &format!("This rule lets {who} run {program} as root without a password, and {why}. Rewriting it is root for whoever can: {line}"),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Variables that, kept for root, decide what root's command loads.
+const DANGEROUS_ENV: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT", "RUBYLIB", "BASH_ENV", "ENV", "NODE_OPTIONS"];
+
+/// A Defaults line that hands the user's environment to root.
+fn sudo_defaults(line: &str) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if line.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == "!env_reset") {
+        out.push(weak(
+            Severity::Warning,
+            "sudo passes the whole environment to root",
+            "/etc/sudoers",
+            &format!("env_reset is off, so the variables of whoever runs sudo, LD_PRELOAD among them, reach the command run as root: {line}"),
+        ));
+    }
+    if let Some(kept) = line.split("env_keep").nth(1) {
+        let named: Vec<&str> = DANGEROUS_ENV.iter().copied().filter(|v| kept.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == *v)).collect();
+        if !named.is_empty() {
+            out.push(weak(
+                Severity::Critical,
+                &format!("sudo keeps {} for the commands it runs as root", named.join(", ")),
+                "/etc/sudoers",
+                &format!("Each of these tells a program what to load before its own code, and sudo passes the user's value to root: {line}\n\nAnyone allowed even one command with sudo becomes root through it."),
             ));
         }
     }
@@ -170,7 +229,7 @@ pub fn path_findings(entries: &[PathEntry]) -> Vec<Finding> {
     out
 }
 
-fn weak(severity: Severity, title: &str, location: &str, detail: &str) -> Finding {
+pub(crate) fn weak(severity: Severity, title: &str, location: &str, detail: &str) -> Finding {
     Finding::note(Issue {
         kind: IssueKind::WeakConfiguration,
         severity,
@@ -195,6 +254,32 @@ mod tests {
         assert_eq!(ssh_option("PermitRootLogin=yes\n", "PermitRootLogin"), Some("yes"));
         assert_eq!(ssh_option("PermitRootLogin = no # comment\n", "PermitRootLogin"), Some("no"));
         assert_eq!(ssh_option("  Port 2222\n", "Port"), Some("2222"));
+    }
+
+    #[test]
+    fn ssh_options_that_open_the_login_itself() {
+        let t: Vec<String> = ssh_findings("PermitUserEnvironment yes\nStrictModes no\n", false).into_iter().map(|f| f.issue.title).collect();
+        assert_eq!(t, vec!["SSH lets users set the environment of their login", "SSH accepts keys from files others can change"]);
+        assert!(ssh_findings("StrictModes yes\nPermitUserEnvironment no\n", false).is_empty());
+    }
+
+    #[test]
+    fn sudo_defaults_that_hand_the_environment_to_root() {
+        let text = "Defaults env_reset\nDefaults env_keep += \"LANG LD_PRELOAD\"\nDefaults:ops !env_reset\nDefaults env_keep += \"XAUTHORITY\"\n";
+        let t: Vec<String> = sudo_findings(text).into_iter().map(|f| f.issue.title).collect();
+        assert_eq!(t, vec!["sudo keeps LD_PRELOAD for the commands it runs as root", "sudo passes the whole environment to root"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_passwordless_command_its_user_can_rewrite_is_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("deploy.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let found = sudo_findings(&format!("ci ALL=(root) NOPASSWD: {}, /usr/bin/true\n", script.display()));
+        assert_eq!(found.len(), 1, "a file that is not root's is flagged; one in /usr/bin is not");
+        assert_eq!(found[0].issue.severity, Severity::Critical);
+        assert!(found[0].issue.title.starts_with("ci runs "));
     }
 
     #[test]

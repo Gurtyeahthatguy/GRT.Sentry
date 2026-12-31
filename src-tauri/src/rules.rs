@@ -164,8 +164,12 @@ fn own_hits(results: yara_x::ScanResults) -> Vec<RuleHit> {
         .collect()
 }
 
+/// The answer for a file that went away between the walk and the rules.
+pub const GONE: &str = "The file was gone before it could be read";
+
 fn describe(error: yara_x::ScanError) -> String {
     match error {
+        yara_x::ScanError::OpenError { err, .. } if err.kind() == std::io::ErrorKind::NotFound => GONE.to_string(),
         yara_x::ScanError::Timeout => "The rules took too long on this file and were stopped".to_string(),
         other => other.to_string(),
     }
@@ -225,10 +229,111 @@ mod tests {
         scan_bytes(text.as_bytes()).unwrap().into_iter().map(|h| h.rule).collect()
     }
 
+    /// One sample from rules/samples.txt.
+    struct Sample {
+        rule: String,
+        hit: bool,
+        bytes: Vec<u8>,
+    }
+
+    /// The bytes a marker's words put in front of a sample, and whether its
+    /// text is stored as UTF-16.
+    fn header(words: &str) -> (Vec<u8>, bool) {
+        let mut head = Vec::new();
+        let mut wide = false;
+        for word in words.split_whitespace() {
+            match word {
+                "elf" => head.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\n"),
+                "pe" => head.extend_from_slice(b"MZ\x90\0\x03\0\0\0\n"),
+                "lnk" => head.extend_from_slice(&[0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]),
+                "one" => {
+                    head.extend_from_slice(&crate::documents::ONENOTE_MAGIC);
+                    head.extend_from_slice(&[0; 16]);
+                    head.extend_from_slice(&[0xE7, 0x16, 0xE3, 0xBD, 0x65, 0x26, 0x11, 0x45, 0xA4, 0xC4, 0x8D, 0x4D, 0x0B, 0x7A, 0x9E, 0xAC]);
+                    head.extend_from_slice(&[0; 20]);
+                }
+                "wide" => wide = true,
+                other => panic!("unknown sample header {other}"),
+            }
+        }
+        (head, wide)
+    }
+
+    fn samples() -> Vec<Sample> {
+        let text = include_str!("../rules/samples.txt");
+        let mut out: Vec<(String, bool, String, String)> = Vec::new();
+        let mut rule = None::<String>;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("### ") {
+                rule = Some(name.trim().to_string());
+                continue;
+            }
+            let marker = line.strip_prefix("+++").map(|r| (true, r)).or_else(|| line.strip_prefix("---").map(|r| (false, r)));
+            match (marker, &rule) {
+                (Some((hit, words)), Some(rule)) => out.push((rule.clone(), hit, words.to_string(), String::new())),
+                _ if rule.is_some() && !out.is_empty() => {
+                    let last = out.last_mut().unwrap();
+                    last.3.push_str(line);
+                    last.3.push('\n');
+                }
+                _ => {}
+            }
+        }
+        out.into_iter()
+            .map(|(rule, hit, words, mut body)| {
+                // A blank line between rules belongs to no sample.
+                while body.ends_with("\n\n") {
+                    body.pop();
+                }
+                let (mut bytes, wide) = header(&words);
+                if wide {
+                    bytes.extend(body.encode_utf16().flat_map(|u| u.to_le_bytes()));
+                } else {
+                    bytes.extend_from_slice(body.as_bytes());
+                }
+                Sample { rule, hit, bytes }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_rule_has_a_sample_it_finds_and_a_lookalike_it_leaves_alone() {
+        let samples = samples();
+        let mut problems = Vec::new();
+        for rule in compiled().unwrap().iter() {
+            let name = rule.identifier();
+            // EICAR is built at run time, see samples::eicar.
+            if name == "eicar_test_file" {
+                continue;
+            }
+            for hit in [true, false] {
+                if !samples.iter().any(|s| s.rule == name && s.hit == hit) {
+                    problems.push(format!("{name} has no {}", if hit { "sample" } else { "lookalike" }));
+                }
+            }
+        }
+        for sample in &samples {
+            let hits = scan_bytes(&sample.bytes).unwrap();
+            let text = String::from_utf8_lossy(&sample.bytes);
+            let mine = hits.iter().any(|h| h.rule == sample.rule);
+            if sample.hit && !mine {
+                problems.push(format!("{} missed:\n{text}", sample.rule));
+            }
+            if !sample.hit {
+                let loud: Vec<&str> = hits.iter().filter(|h| h.rule == sample.rule || h.severity > Severity::Info).map(|h| h.rule.as_str()).collect();
+                if !loud.is_empty() {
+                    problems.push(format!("the lookalike for {} raised {loud:?}:\n{text}", sample.rule));
+                }
+            }
+        }
+        assert!(samples.iter().all(|s| compiled().unwrap().iter().any(|r| r.identifier() == s.rule)), "a sample names no rule");
+        assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+    }
+
     #[test]
     fn the_rules_compile_and_every_one_says_what_it_found() {
         let rules = compiled().unwrap();
-        assert!(rules.iter().len() >= 20);
+        assert!(rules.iter().len() >= 100);
         for rule in rules.iter() {
             let keys: Vec<&str> = rule.metadata().map(|(k, _)| k).collect();
             for wanted in ["severity", "title", "detail"] {

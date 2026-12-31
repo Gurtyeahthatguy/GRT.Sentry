@@ -1,7 +1,7 @@
 // The Settings tab, and the facts about this installation underneath it.
 
-import { api } from "./api.js";
-import { clear, el, errorText, formatCount, formatTime, toast } from "./ui.js";
+import { api, dialog } from "./api.js";
+import { button, clear, el, errorText, formatCount, formatTime, nameButtons, timeAgo, toast } from "./ui.js";
 import { setAutoRefresh } from "./connections.js";
 
 let current = null;
@@ -13,6 +13,9 @@ export function initSettings(onThemeChange) {
   document.getElementById("btn-save-schedule").addEventListener("click", saveSchedule);
   document.getElementById("watch-folders").addEventListener("change", toggleWatcher);
   document.getElementById("decoy").addEventListener("change", toggleDecoy);
+  document.getElementById("background-watch").addEventListener("change", toggleWatch);
+  document.getElementById("btn-import-hashes").addEventListener("click", importHashes);
+  document.getElementById("btn-import-vulns").addEventListener("click", importVulns);
 }
 
 export async function load() {
@@ -22,7 +25,79 @@ export async function load() {
   } catch (error) {
     toast(errorText(error), true);
   }
-  await loadFacts();
+  await Promise.all([loadFacts(), loadLists("hashes"), loadLists("vulns")]);
+}
+
+/** The lists imported by hand: known malware hashes and vulnerability advisories. */
+const LISTS = {
+  hashes: { container: "hash-lists", list: () => api.listHashLists(), remove: (id) => api.removeHashList(id), unit: "hashes" },
+  vulns: {
+    container: "vuln-lists",
+    list: () => api.listVulnLists(),
+    remove: (id) => api.removeVulnList(id),
+    unit: "fixed vulnerabilities",
+  },
+};
+
+async function loadLists(kind) {
+  const { container: id, list: fetch, remove, unit } = LISTS[kind];
+  const container = document.getElementById(id);
+  clear(container);
+  let lists = [];
+  try {
+    lists = await fetch();
+  } catch (error) {
+    container.append(el("div", "empty", errorText(error)));
+    return;
+  }
+  if (lists.length === 0) {
+    container.append(el("div", "empty", "No list imported."));
+    return;
+  }
+  for (const list of lists) {
+    const card = el("div", "card");
+    const main = el("div", "card-main");
+    main.append(el("div", "card-title", list.name));
+    main.append(el("div", "card-sub", `${formatCount(list.count)} ${unit} · imported ${timeAgo(list.imported_at)}`));
+    const actions = el("div", "card-actions");
+    actions.append(
+      button("Remove", async () => {
+        try {
+          await remove(list.id);
+          loadLists(kind);
+        } catch (error) {
+          toast(errorText(error), true);
+        }
+      })
+    );
+    nameButtons(actions, list.name);
+    card.append(main, actions);
+    container.append(card);
+  }
+}
+
+async function importHashes() {
+  const chosen = await dialog.open({ multiple: false, title: "Choose a list of SHA-256 hashes" });
+  if (!chosen) return;
+  toast("Importing the list…");
+  try {
+    toast(await api.importHashList(chosen, null));
+  } catch (error) {
+    toast(errorText(error), true);
+  }
+  loadLists("hashes");
+}
+
+async function importVulns() {
+  const chosen = await dialog.open({ multiple: false, title: "Choose advisories in the OSV format" });
+  if (!chosen) return;
+  toast("Importing the advisories…");
+  try {
+    toast(await api.importVulnList(chosen, null));
+  } catch (error) {
+    toast(errorText(error), true);
+  }
+  loadLists("vulns");
 }
 
 function fill(config) {
@@ -161,6 +236,26 @@ async function toggleDecoy(event) {
   loadFacts();
 }
 
+async function toggleWatch(event) {
+  const enabled = event.target.checked;
+  try {
+    showWatch(await api.setBackgroundWatch(enabled));
+    toast(enabled ? "The background watch is on, now and at every login." : "The background watch is off.");
+  } catch (error) {
+    event.target.checked = !enabled;
+    toast(errorText(error), true);
+  }
+}
+
+function showWatch(watch) {
+  document.getElementById("background-watch").checked = watch.enabled;
+  document.getElementById("background-watch-status").textContent = !watch.enabled
+    ? "Off. When on, a small process of yours checks each new file in the scan folders with the rules, your indicators and known hashes, and looks at new connections every few seconds. It notifies and blocks nothing."
+    : watch.running
+      ? "On and running. Notifications come for a file that matches, an address among your indicators, or a program using the network for the first time. The next scan lists what it saw."
+      : "On, but not running now. It starts at the next login.";
+}
+
 async function saveSchedule() {
   const choice = document.getElementById("schedule-frequency").value;
   try {
@@ -184,8 +279,19 @@ function showSchedule(schedule) {
 
   select.value = schedule.enabled && schedule.frequency ? schedule.frequency : "off";
   node.textContent = schedule.enabled
-    ? `On${schedule.next_run ? `. Next: ${schedule.next_run}` : "."} The scan runs without a window and sends a notification only when something new needs attention.`
+    ? `On${schedule.next_run ? `. Next: ${schedule.next_run}` : "."} The scan runs without a window and sends a notification only when something new needs attention.${schedule.other_program ? ` It runs another copy of the program, ${schedule.other_program}: save the schedule again to run this one.` : ""}`
     : "Off. A scheduled scan runs the same checks in the background and notifies you only when something new is found.";
+}
+
+/** One line per protection: whether it is on, and what that means. */
+function showProtections(list) {
+  const node = document.getElementById("protections");
+  clear(node);
+  for (const item of list) {
+    const row = el("li", item.on ? "is-on" : "is-off");
+    row.append(el("span", "protection-state", item.on ? "on" : "off"), " ", el("strong", null, item.name), el("span", null, ` ${item.detail}`));
+    node.append(row);
+  }
 }
 
 async function loadFacts() {
@@ -201,6 +307,8 @@ async function loadFacts() {
   }
 
   showSchedule(info.schedule);
+  showWatch(info.background_watch);
+  showProtections(info.protections || []);
 
   const facts = [
     ["version", info.version],

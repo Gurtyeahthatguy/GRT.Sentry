@@ -35,23 +35,55 @@ pub struct Failure {
     pub user: Option<String>,
 }
 
+/// Which of the lines a failed attempt leaves this is. One attempt can leave one of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Wording {
+    /// `Invalid user bob from ...`
+    UnknownUser,
+    /// `pam_unix(sshd:auth): authentication failure; ... rhost=...`
+    Pam,
+    /// `Failed password for bob from ...`
+    Refused,
+}
+
+/// More repeats than this in one line add nothing to the count.
+const MAX_REPEATS: usize = 1000;
+
+/// What a line says once the time, the host and the program are off it, and
+/// how many times rsyslog says it was repeated.
+///
+/// The start of the message is what counts, since the name a stranger typed
+/// comes later and can spell anything.
+fn message(line: &str) -> Option<(Wording, usize, &str)> {
+    if let Some(wording) = wording(line) {
+        return Some((wording, 1, line));
+    }
+    let text = line.split_once(": ")?.1.trim_start();
+    if let Some((times, inner)) = text.strip_prefix("message repeated ").and_then(|t| t.split_once(" times: [ ")) {
+        let inner = inner.trim_end().strip_suffix(']').unwrap_or(inner);
+        return Some((wording(inner)?, times.parse::<usize>().ok()?.clamp(1, MAX_REPEATS), inner));
+    }
+    Some((wording(text)?, 1, text))
+}
+
 /// The phrasings that mean a login did not succeed.
-fn is_failure(line: &str) -> bool {
-    line.contains("Failed password")
-        || line.contains("Failed publickey")
-        || line.contains("authentication failure")
-        || line.contains("Invalid user")
-        || line.contains("Failed keyboard-interactive")
+fn wording(text: &str) -> Option<Wording> {
+    if ["Failed password", "Failed publickey", "Failed keyboard-interactive"].iter().any(|p| text.starts_with(p)) {
+        Some(Wording::Refused)
+    } else if text.starts_with("Invalid user") {
+        Some(Wording::UnknownUser)
+    } else if (text.starts_with("pam_") || text.starts_with("PAM ")) && text.contains("authentication failure") {
+        Some(Wording::Pam)
+    } else {
+        None
+    }
 }
 
 /// Reads one line into a failure, when it is one.
-pub fn parse_line(line: &str, now: i64) -> Option<Failure> {
-    if !is_failure(line) {
-        return None;
-    }
-
+fn parse_line(line: &str, now: i64) -> Option<(Wording, usize, Failure)> {
+    let (wording, times, text) = message(line)?;
     let timestamp = parse_timestamp(line, now).unwrap_or(now);
-    Some(Failure { timestamp, address: extract_address(line), user: extract_user(line) })
+    Some((wording, times, Failure { timestamp, address: extract_address(wording, text), user: extract_user(wording, text) }))
 }
 
 /// When a line of the record was written.
@@ -92,54 +124,63 @@ fn parse_timestamp(line: &str, now: i64) -> Option<i64> {
 }
 
 /// The remote address, written as `from 1.2.3.4` or `rhost=1.2.3.4`.
-fn extract_address(line: &str) -> Option<String> {
-    let start = line
-        .find("rhost=")
-        .map(|index| index + 6)
-        .or_else(|| line.find(" from ").map(|index| index + 6))?;
-    let candidate = line[start..].split_whitespace().next()?;
-
+///
+/// sshd writes the name first and the address after it, so the last `from` is
+/// its own; PAM writes the address first, so there it is the first `rhost`. The
+/// other one could be part of a name such as `x from 1.2.3.4`, typed to have
+/// somebody else blocked.
+fn extract_address(wording: Wording, text: &str) -> Option<String> {
+    let rest = match wording {
+        Wording::Pam => text.split_once(" rhost=")?.1,
+        _ => text.rsplit_once(" from ")?.1,
+    };
     // Parsed rather than pattern-matched, since it goes on to the firewall.
-    candidate.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+    rest.split_whitespace().next()?.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
 }
 
-fn extract_user(line: &str) -> Option<String> {
-    if let Some(index) = line.find("Invalid user ") {
-        return line[index + 13..].split_whitespace().next().map(|s| s.to_string());
-    }
-    if let Some(index) = line.find(" for ") {
-        let candidate = line[index + 5..].split_whitespace().next()?;
-        if candidate != "invalid" {
-            return Some(candidate.to_string());
+fn extract_user(wording: Wording, text: &str) -> Option<String> {
+    let name = match wording {
+        Wording::Pam => text.split_once(" user=")?.1,
+        Wording::UnknownUser => text.strip_prefix("Invalid user ")?.rsplit_once(" from ")?.0,
+        Wording::Refused => {
+            let rest = text.split_once(" for ")?.1;
+            let rest = rest.strip_prefix("invalid user ").unwrap_or(rest);
+            rest.rsplit_once(" from ")?.0
         }
-    }
-    if let Some(index) = line.find("user=") {
-        return line[index + 5..].split_whitespace().next().map(|s| s.to_string());
-    }
-    None
+    };
+    let name: String = name.trim().chars().take(64).collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Counts failures per address inside the window.
+///
+/// An attempt with a name that does not exist leaves three lines, so what is
+/// counted is the wording an address left most often, not every line.
 pub fn summarise(text: &str, now: i64) -> (HashMap<String, Vec<Failure>>, usize) {
-    let mut by_address: HashMap<String, Vec<Failure>> = HashMap::new();
+    let mut by_address: HashMap<String, HashMap<Wording, Vec<Failure>>> = HashMap::new();
     let mut local = 0usize;
 
-    let failures: Vec<Failure> = if crate::winevents::is_event_xml(text) {
-        crate::winevents::failures(&crate::winevents::parse(text, now))
+    let failures: Vec<(Wording, usize, Failure)> = if crate::winevents::is_event_xml(text) {
+        let events = crate::winevents::failures(&crate::winevents::parse(text, now));
+        events.into_iter().map(|failure| (Wording::Refused, 1, failure)).collect()
     } else {
         text.lines().filter_map(|line| parse_line(line, now)).collect()
     };
-    for failure in failures {
+    for (wording, times, failure) in failures {
         if now - failure.timestamp > WINDOW {
             continue;
         }
         match &failure.address {
-            Some(address) => by_address.entry(address.clone()).or_default().push(failure),
-            None => local += 1,
+            Some(address) => {
+                let same = by_address.entry(address.clone()).or_default().entry(wording).or_default();
+                same.extend(std::iter::repeat_n(failure, times));
+            }
+            None => local += times,
         }
     }
 
-    (by_address, local)
+    let most = |kinds: HashMap<Wording, Vec<Failure>>| kinds.into_iter().max_by_key(|(wording, f)| (f.len(), *wording)).map(|(_, f)| f);
+    (by_address.into_iter().filter_map(|(address, kinds)| Some((address, most(kinds)?))).collect(), local)
 }
 
 /// Issues for the addresses that went over the threshold.
@@ -264,41 +305,88 @@ mod tests {
 
     const NOW: i64 = 1_787_000_000; // a fixed point in time
 
+    fn read(line: &str) -> Option<Failure> {
+        parse_line(line, NOW).map(|(_, _, failure)| failure)
+    }
+
+    fn address(line: &str) -> Option<String> {
+        read(line)?.address
+    }
+
+    fn user(line: &str) -> Option<String> {
+        read(line)?.user
+    }
+
     #[test]
     fn the_three_wordings_of_failure_are_all_recognised() {
-        assert!(is_failure("Failed password for root from 1.2.3.4 port 22 ssh2"));
-        assert!(is_failure("pam_unix(sshd:auth): authentication failure; rhost=1.2.3.4"));
-        assert!(is_failure("Invalid user admin from 1.2.3.4"));
-        assert!(!is_failure("Accepted password for user from 192.168.1.5 port 22 ssh2"));
-        assert!(!is_failure("session opened for user root"));
+        assert!(read("Failed password for root from 1.2.3.4 port 22 ssh2").is_some());
+        assert!(read("Dec 27 10:00:00 h sshd[1]: pam_unix(sshd:auth): authentication failure; rhost=1.2.3.4").is_some());
+        assert!(read("Dec 27 10:00:00 h sshd-session[1]: Invalid user admin from 1.2.3.4").is_some());
+        assert!(read("Accepted password for user from 192.168.1.5 port 22 ssh2").is_none());
+        assert!(read("session opened for user root").is_none());
     }
 
     #[test]
     fn an_address_is_found_in_either_spelling_and_validated() {
+        assert_eq!(address("Failed password for root from 185.220.101.7 port 22 ssh2").as_deref(), Some("185.220.101.7"));
         assert_eq!(
-            extract_address("Failed password for root from 185.220.101.7 port 22 ssh2").as_deref(),
-            Some("185.220.101.7")
-        );
-        assert_eq!(
-            extract_address("authentication failure; logname= uid=0 rhost=10.0.0.9 user=root").as_deref(),
+            address("pam_unix(sshd:auth): authentication failure; logname= uid=0 rhost=10.0.0.9 user=root").as_deref(),
             Some("10.0.0.9")
         );
         // A hostname where an address was expected is not passed on.
-        assert_eq!(extract_address("Failed password for root from evil.example.com port 22"), None);
-        assert_eq!(extract_address("Failed password for root"), None);
+        assert_eq!(address("Failed password for root from evil.example.com port 22"), None);
+        assert_eq!(address("Failed password for root"), None);
+    }
+
+    #[test]
+    fn a_name_that_spells_an_address_does_not_have_that_address_blamed() {
+        for line in [
+            "Dec 27 10:00:00 h sshd[1]: Invalid user x from 198.51.100.9 from 203.0.113.7 port 22",
+            "Dec 27 10:00:00 h sshd[1]: Invalid user x rhost=198.51.100.9 from 203.0.113.7 port 22",
+            "Dec 27 10:00:00 h sshd[1]: Failed password for invalid user x from 198.51.100.9 port 22 ssh2 from 203.0.113.7 port 22 ssh2",
+            "Dec 27 10:00:00 h sshd[1]: Failed password for invalid user a: Failed password for b from 198.51.100.9 from 203.0.113.7 port 22 ssh2",
+            "Dec 27 10:00:00 h sshd[1]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.7  user=x rhost=198.51.100.9 from 198.51.100.9",
+        ] {
+            assert_eq!(address(line).as_deref(), Some("203.0.113.7"), "{line}");
+        }
+        // Another message, with a failure in the name.
+        for line in [
+            "Dec 27 10:00:00 h sshd[1]: Connection closed by invalid user Failed password for x from 198.51.100.9 203.0.113.7 port 22 [preauth]",
+            "Dec 27 10:00:00 h sshd[1]: Connection closed by invalid user pam_ authentication failure rhost=198.51.100.9 203.0.113.7 port 22 [preauth]",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
     }
 
     #[test]
     fn the_account_being_tried_is_extracted() {
-        assert_eq!(extract_user("Invalid user admin from 1.2.3.4").as_deref(), Some("admin"));
+        assert_eq!(user("Invalid user admin from 1.2.3.4").as_deref(), Some("admin"));
+        assert_eq!(user("Failed password for root from 1.2.3.4 port 22 ssh2").as_deref(), Some("root"));
+        assert_eq!(user("Failed password for invalid user bob from 1.2.3.4 port 22 ssh2").as_deref(), Some("bob"));
         assert_eq!(
-            extract_user("Failed password for root from 1.2.3.4 port 22 ssh2").as_deref(),
-            Some("root")
-        );
-        assert_eq!(
-            extract_user("authentication failure; logname= uid=0 rhost=1.2.3.4 user=admin").as_deref(),
+            user("pam_unix(sshd:auth): authentication failure; logname= uid=0 ruser= rhost=1.2.3.4  user=admin").as_deref(),
             Some("admin")
         );
+        assert_eq!(user("pam_unix(sshd:auth): authentication failure; logname= uid=0 ruser= rhost=1.2.3.4"), None);
+    }
+
+    #[test]
+    fn one_attempt_is_counted_once_and_a_repeated_line_as_often_as_it_says() {
+        let stamp = chrono::Utc.timestamp_opt(NOW - 60, 0).unwrap().to_rfc3339();
+        let attempt = format!(
+            "{stamp} h sshd[1]: Invalid user bob from 1.2.3.4 port 22\n\
+             {stamp} h sshd[1]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=1.2.3.4\n\
+             {stamp} h sshd[1]: Failed password for invalid user bob from 1.2.3.4 port 22 ssh2\n"
+        );
+        let counted = |text: &str| summarise(text, NOW).0["1.2.3.4"].clone();
+        assert_eq!(counted(&attempt).len(), 1);
+        assert_eq!(counted(&attempt)[0].user.as_deref(), Some("bob"));
+        assert_eq!(counted(&attempt.repeat(4)).len(), 4);
+
+        let repeated = format!("{stamp} h sshd[1]: message repeated 3 times: [ Failed password for root from 1.2.3.4 port 22 ssh2]\n");
+        assert_eq!(counted(&repeated).len(), 3);
+        // With keys only, sshd writes nothing but the unknown name.
+        assert_eq!(counted(&format!("{stamp} h sshd[1]: Invalid user bob from 1.2.3.4 port 22\n")).len(), 1);
     }
 
     #[test]

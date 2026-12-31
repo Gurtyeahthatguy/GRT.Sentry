@@ -19,6 +19,14 @@ GRT Sentry, a local security scanner
   grt-sentry --compare       print what changed between the last two scans
   grt-sentry --connections   list the active network connections
   grt-sentry --decoy         listen on the decoy port until stopped, and print who knocks
+  grt-sentry --watch         check new files and connections until stopped, and notify
+  grt-sentry --memory        as root, print what other programs' memory holds, as JSON
+  grt-sentry --import-hashes FILE [NAME]
+                             import a list of known malware SHA-256 hashes
+  grt-sentry --import-vulns FILE [NAME]
+                             import security advisories in the OSV format
+  grt-sentry --firewall restore | +ADDRESS[@UNTIL] | -ADDRESS ...
+                             as root, make the firewall table and change it
   grt-sentry --where         print where the data, configuration and quarantine live
   grt-sentry --version       print the version
   grt-sentry --help          print this
@@ -51,6 +59,11 @@ pub fn maybe_run() -> Option<i32> {
         "--compare" => Some(print_report(true)),
         "--connections" => Some(print_connections()),
         "--decoy" => Some(run_decoy()),
+        "--watch" => Some(crate::watch::run()),
+        "--memory" => Some(crate::memory::run_child()),
+        "--import-hashes" => Some(import_hashes(&args)),
+        "--import-vulns" => Some(import_vulns(&args)),
+        "--firewall" => Some(change_firewall(&args)),
         _ => None,
     }
 }
@@ -155,6 +168,67 @@ fn print_report(compare: bool) -> i32 {
     match text {
         Ok(text) => {
             print!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("grt-sentry: {e}");
+            2
+        }
+    }
+}
+
+/// `--import-hashes FILE [NAME]`, the list named after its file unless told.
+fn import_hashes(args: &[String]) -> i32 {
+    let rest: Vec<&String> = args.iter().skip_while(|a| *a != "--import-hashes").skip(1).collect();
+    let Some(file) = rest.first() else {
+        eprintln!("grt-sentry: --import-hashes needs the file to read");
+        return 2;
+    };
+    let path = std::path::Path::new(file.as_str());
+    let name = rest.get(1).map(|n| n.to_string()).unwrap_or_else(|| {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    });
+    match crate::knownhashes::import(path, &name) {
+        Ok(count) => {
+            println!("{count} hashes imported from {file} as \"{name}\".");
+            0
+        }
+        Err(e) => {
+            eprintln!("grt-sentry: {e}");
+            2
+        }
+    }
+}
+
+/// `--firewall`, run as root by the startup service or through pkexec.
+fn change_firewall(args: &[String]) -> i32 {
+    let rest: Vec<String> = args.iter().skip_while(|a| *a != "--firewall").skip(1).cloned().collect();
+    match crate::platform::firewall_command(&rest) {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("grt-sentry: {e}");
+            2
+        }
+    }
+}
+
+/// `--import-vulns FILE [NAME]`, the same shape for OSV advisories.
+fn import_vulns(args: &[String]) -> i32 {
+    let rest: Vec<&String> = args.iter().skip_while(|a| *a != "--import-vulns").skip(1).collect();
+    let Some(file) = rest.first() else {
+        eprintln!("grt-sentry: --import-vulns needs the file to read");
+        return 2;
+    };
+    let path = std::path::Path::new(file.as_str());
+    let name = rest.get(1).map(|n| n.to_string()).unwrap_or_else(|| {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    });
+    match crate::vulns::import(path, &name) {
+        Ok(count) => {
+            println!("{count} fixed vulnerabilities imported from {file} as \"{name}\".");
             0
         }
         Err(e) => {
@@ -294,7 +368,7 @@ mod tests {
 
     #[test]
     fn the_usage_text_lists_every_mode_the_parser_accepts() {
-        for mode in ["--scan", "--status", "--report", "--compare", "--connections", "--decoy", "--where", "--version", "--help"] {
+        for mode in ["--scan", "--status", "--report", "--compare", "--connections", "--decoy", "--watch", "--memory", "--import-hashes", "--import-vulns", "--firewall", "--where", "--version", "--help"] {
             assert!(USAGE.contains(mode), "{mode} is accepted but not documented");
         }
     }

@@ -20,6 +20,7 @@ use crate::state::{Action, Finding, Issue, IssueKind, IssueTarget, Severity};
 /// Everything that will start by itself, sorted so two runs agree.
 pub fn collect() -> Vec<AutostartEntry> {
     let mut entries = platform::autostart_entries();
+    entries.extend(crate::backdoors::entries());
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     entries.dedup_by(|a, b| a.key == b.key);
     entries
@@ -56,7 +57,7 @@ fn source_started(conn: &Connection, source: &str) -> bool {
 /// usually a person's own alias, so it is information unless the rules see
 /// something in it.
 fn severity_of(entry: &AutostartEntry) -> (Severity, Option<String>) {
-    if entry.source != "shell startup" {
+    if entry.source != "shell startup" && entry.source != "session environment" {
         return (Severity::Warning, None);
     }
     let hits = crate::rules::scan_bytes(entry.command.as_bytes()).unwrap_or_default();
@@ -71,7 +72,8 @@ fn severity_of(entry: &AutostartEntry) -> (Severity, Option<String>) {
 /// A source seen for the first time records everything and reports nothing,
 /// so whatever was installed before is taken as given. The interface says so.
 pub fn findings(conn: &Connection) -> Vec<Finding> {
-    findings_for(conn, &collect(), platform::AUTOSTART_SOURCES)
+    let sources: Vec<&str> = platform::AUTOSTART_SOURCES.iter().chain(crate::backdoors::SOURCES).copied().collect();
+    findings_for(conn, &collect(), &sources)
 }
 
 pub fn findings_for(conn: &Connection, entries: &[AutostartEntry], sources: &[&str]) -> Vec<Finding> {
@@ -100,7 +102,11 @@ pub fn findings_for(conn: &Connection, entries: &[AutostartEntry], sources: &[&s
             Issue {
                 kind: IssueKind::UnknownAutostartEntry,
                 severity,
-                title: format!("New startup entry: {}", entry.name),
+                title: if crate::backdoors::SOURCES.contains(&entry.source.as_str()) {
+                    format!("New way back in: {}", entry.name)
+                } else {
+                    format!("New startup entry: {}", entry.name)
+                },
                 location: format!("{}: {}", entry.source, entry.command),
                 detail: Some({
                     let mut detail = format!(

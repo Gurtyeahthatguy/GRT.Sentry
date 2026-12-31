@@ -9,22 +9,22 @@
   <body>
     <header class="chrome">
       <div class="brand">GRT Sentry</div>
-      <nav class="tabs" id="tabs">
-        <button class="tab is-active" data-tab="status">Status</button>
-        <button class="tab" data-tab="connections">Connections</button>
-        <button class="tab" data-tab="quarantine">Quarantine</button>
-        <button class="tab" data-tab="history">History</button>
-        <button class="tab" data-tab="settings">Settings</button>
+      <nav class="tabs" id="tabs" role="tablist" aria-label="Views">
+        <button class="tab is-active" data-tab="status" role="tab" aria-selected="true" aria-controls="panel-status" aria-keyshortcuts="Control+1">Status</button>
+        <button class="tab" data-tab="connections" role="tab" aria-selected="false" aria-controls="panel-connections" aria-keyshortcuts="Control+2" tabindex="-1">Connections</button>
+        <button class="tab" data-tab="quarantine" role="tab" aria-selected="false" aria-controls="panel-quarantine" aria-keyshortcuts="Control+3" tabindex="-1">Quarantine</button>
+        <button class="tab" data-tab="history" role="tab" aria-selected="false" aria-controls="panel-history" aria-keyshortcuts="Control+4" tabindex="-1">History</button>
+        <button class="tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="panel-settings" aria-keyshortcuts="Control+5" tabindex="-1">Settings</button>
       </nav>
       <div class="chrome-end"><span id="version" class="dim"></span></div>
     </header>
 
     <main>
       <!-- Status ------------------------------------------------------->
-      <section class="panel is-active" id="panel-status">
+      <section class="panel is-active" id="panel-status" role="tabpanel" aria-label="Status">
         <div class="verdict" id="verdict">
           <div class="verdict-mark" id="verdict-mark" aria-hidden="true"></div>
-          <h1 class="verdict-line" id="verdict-line">Not scanned yet</h1>
+          <h1 class="verdict-line" id="verdict-line" aria-live="polite">Not scanned yet</h1>
           <p class="verdict-detail dim" id="verdict-detail">
             Press Scan now to check files, connections, updates, startup entries and system files.
           </p>
@@ -38,8 +38,8 @@
           </div>
 
           <div class="progress" id="progress" hidden>
-            <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
-            <div class="progress-text dim" id="progress-text"></div>
+            <div class="progress-bar" id="progress-bar" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="progress-fill"></div></div>
+            <div class="progress-text dim" id="progress-text" aria-live="polite"></div>
           </div>
         </div>
 
@@ -47,11 +47,11 @@
       </section>
 
       <!-- Connections -------------------------------------------------->
-      <section class="panel" id="panel-connections">
+      <section class="panel" id="panel-connections" role="tabpanel" aria-label="Connections">
         <div class="toolbar">
           <button id="btn-refresh-connections">Refresh</button>
           <button id="btn-read-capture">Read a capture…</button>
-          <input type="search" id="connection-filter" placeholder="Filter by process, address or place" />
+          <input type="search" id="connection-filter" aria-label="Filter connections" placeholder="Filter by process, address or place" />
           <label class="check"><input type="checkbox" id="hide-private" checked /> Hide local network</label>
           <span class="dim" id="connection-count"></span>
         </div>
@@ -79,7 +79,7 @@
       </section>
 
       <!-- Quarantine --------------------------------------------------->
-      <section class="panel" id="panel-quarantine">
+      <section class="panel" id="panel-quarantine" role="tabpanel" aria-label="Quarantine">
         <h2>Quarantined files</h2>
         <p class="dim">
           Moved out of the way, renamed and stripped of every permission, but not destroyed.
@@ -103,7 +103,7 @@
       </section>
 
       <!-- History ------------------------------------------------------>
-      <section class="panel" id="panel-history">
+      <section class="panel" id="panel-history" role="tabpanel" aria-label="History">
         <h2>Past scans</h2>
         <p class="dim">
           Each scan as a report to read or save, and what changed from the one before it or since
@@ -116,7 +116,7 @@
       </section>
 
       <!-- Settings ----------------------------------------------------->
-      <section class="panel" id="panel-settings">
+      <section class="panel" id="panel-settings" role="tabpanel" aria-label="Settings">
         <h2>VirusTotal</h2>
         <div class="field">
           <label for="api-key">API key</label>
@@ -170,6 +170,25 @@
         <label class="check"><input type="checkbox" id="scan-on-startup" /> Scan when the window opens</label>
         <label class="check"><input type="checkbox" id="watch-folders" /> Watch those folders and say when something new arrives</label>
 
+        <h2>Known malware hashes</h2>
+        <p class="hint dim">
+          Lists of SHA-256 hashes of known malware, which you download yourself and import here,
+          such as the full SHA-256 list from MalwareBazaar. Every file a scan reads, inside
+          archives too, is looked up in them. Nothing is fetched by GRT Sentry.
+        </p>
+        <div id="hash-lists" class="cards"></div>
+        <div class="row"><button id="btn-import-hashes">Import a list…</button></div>
+
+        <h2>Known vulnerabilities</h2>
+        <p class="hint dim">
+          Security advisories in the OSV format, which you download yourself and import here, such
+          as the Debian or Ubuntu export of osv.dev; read the licence of the one you choose. Each
+          scan names the installed packages a published fix has not reached yet. Nothing is fetched
+          by GRT Sentry.
+        </p>
+        <div id="vuln-lists" class="cards"></div>
+        <div class="row"><button id="btn-import-vulns">Import advisories…</button></div>
+
         <h2>When something is found</h2>
         <label class="check"><input type="checkbox" id="auto-quarantine" /> Quarantine automatically above a number of detections</label>
         <div class="field">
@@ -189,7 +208,7 @@
         <h2>Scheduled scan</h2>
         <div class="field">
           <div class="row">
-            <select id="schedule-frequency">
+            <select id="schedule-frequency" aria-label="How often the scheduled scan runs">
               <option value="off">Off</option>
               <option value="hourly">Hourly</option>
               <option value="daily">Daily</option>
@@ -199,6 +218,10 @@
           </div>
           <p class="hint dim" id="schedule-status"></p>
         </div>
+
+        <h2>Background watch</h2>
+        <label class="check"><input type="checkbox" id="background-watch" /> Check new files and connections in the background</label>
+        <p class="hint dim" id="background-watch-status"></p>
 
         <h2>System checks</h2>
         <div class="field">
@@ -213,7 +236,7 @@
           <label for="integrity-paths">System files to watch, one per line</label>
           <textarea id="integrity-paths" rows="5" spellcheck="false"></textarea>
         </div>
-        <label class="check"><input type="checkbox" id="check-packages" /> Compare system programs with what their packages installed</label>
+        <label class="check"><input type="checkbox" id="check-packages" /> Compare system programs and libraries with what their packages installed</label>
         <label class="check"><input type="checkbox" id="check-system" /> Look for rootkits, privileged files, changed system folders and weak settings</label>
 
         <h2>Connections</h2>
@@ -234,7 +257,7 @@
 
         <h2>Appearance</h2>
         <div class="field">
-          <select id="theme">
+          <select id="theme" aria-label="Theme">
             <option value="system">Follow the desktop</option>
             <option value="light">Light</option>
             <option value="dark">Dark</option>
@@ -247,11 +270,12 @@
         </div>
 
         <h2>This installation</h2>
+        <ul class="protections" id="protections" aria-label="Protections in place"></ul>
         <dl class="facts" id="system-facts"></dl>
       </section>
     </main>
 
-    <div class="toast" id="toast" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
     <script type="module" src="js/main.js"></script>
   </body>

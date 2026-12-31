@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 
-/// Repeat events for one path are ignored inside this window.
-const DEBOUNCE: Duration = Duration::from_secs(3);
+/// Repeat events for one path are ignored inside this window, in the window's notices.
+pub const DEBOUNCE: Duration = Duration::from_secs(3);
 
 /// Keeps the watcher alive. Dropping it stops watching.
 pub struct FolderWatcher {
@@ -27,7 +27,7 @@ pub struct FolderWatcher {
 ///
 /// `on_file` runs on the watcher's own thread, so it should hand the path on
 /// rather than do work.
-pub fn start<F>(paths: &[String], deep: bool, on_file: F) -> Result<FolderWatcher, String>
+pub fn start<F>(paths: &[String], deep: bool, debounce: Duration, on_file: F) -> Result<FolderWatcher, String>
 where
     F: Fn(String) + Send + 'static,
 {
@@ -55,7 +55,7 @@ where
                 let mut recent = recent.lock().unwrap();
                 let now = Instant::now();
                 if let Some(previous) = recent.get(&key) {
-                    if now.duration_since(*previous) < DEBOUNCE {
+                    if now.duration_since(*previous) < debounce {
                         continue;
                     }
                 }
@@ -102,7 +102,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
 
-        let _watcher = start(&[dir.path().to_string_lossy().into_owned()], false, move |path| {
+        let _watcher = start(&[dir.path().to_string_lossy().into_owned()], false, DEBOUNCE, move |path| {
             let _ = tx.send(path);
         })
         .expect("the watcher must start");
@@ -124,7 +124,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
 
-        let _watcher = start(&[dir.path().to_string_lossy().into_owned()], false, move |path| {
+        let _watcher = start(&[dir.path().to_string_lossy().into_owned()], false, DEBOUNCE, move |path| {
             let _ = tx.send(path);
         })
         .unwrap();
@@ -137,6 +137,6 @@ mod tests {
 
     #[test]
     fn watching_nothing_that_exists_is_an_error_rather_than_a_silent_no_op() {
-        assert!(start(&["/nonexistent/place".to_string()], false, |_| {}).is_err());
+        assert!(start(&["/nonexistent/place".to_string()], false, DEBOUNCE, |_| {}).is_err());
     }
 }

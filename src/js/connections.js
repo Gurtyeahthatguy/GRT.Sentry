@@ -1,7 +1,7 @@
 // The Connections tab: what this machine is talking to.
 
 import { api, dialog } from "./api.js";
-import { button, clear, el, errorText, formatCount, formatSize, paginate, toast } from "./ui.js";
+import { button, clear, el, errorText, formatCount, formatSize, nameButtons, paginate, toast } from "./ui.js";
 import { refreshStatus } from "./status.js";
 
 const PAGE_SIZE = 60;
@@ -75,12 +75,17 @@ async function readCapture() {
 }
 
 /** Reads the current sockets, when the tab is opened. */
+let loading = false;
+
 export async function load() {
+  loading = true;
   try {
     all = await api.listConnections();
     draw();
   } catch (error) {
     toast(errorText(error), true);
+  } finally {
+    loading = false;
   }
 }
 
@@ -94,7 +99,8 @@ export function setAutoRefresh(seconds) {
   timer = null;
   if (seconds > 0) {
     timer = setInterval(() => {
-      if (document.getElementById("panel-connections").classList.contains("is-active")) load();
+      // During a scan an answer can take longer than the time between two refreshes.
+      if (!loading && document.getElementById("panel-connections").classList.contains("is-active")) load();
     }, seconds * 1000);
   }
 }
@@ -194,6 +200,29 @@ function renderRow(c) {
     )
   );
 
+  if (!c.private) {
+    actions.append(
+      button(
+        "Block address",
+        async () => {
+          const confirmed = await dialog.ask(
+            `Block address: ${c.remote_addr}\n\nIt can be lifted from the action log in the Quarantine tab.`,
+            { title: "Block address", kind: "warning" }
+          );
+          if (!confirmed) return;
+
+          try {
+            toast(await api.blockAddress(c.remote_addr));
+            load();
+          } catch (error) {
+            toast(errorText(error), true);
+          }
+        },
+        "danger"
+      )
+    );
+  }
+
   if (!c.private && !c.trusted) {
     actions.append(
       button("Trust", async () => {
@@ -207,6 +236,7 @@ function renderRow(c) {
       })
     );
   }
+  nameButtons(actions, `${c.process_name || "an unidentified process"} to ${c.remote_addr}`);
   row.append(actions);
 
   return row;

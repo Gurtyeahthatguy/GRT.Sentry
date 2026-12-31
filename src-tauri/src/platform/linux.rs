@@ -11,8 +11,8 @@ use std::process::Command;
 use procfs::process::{all_processes, FDTarget};
 
 use super::{
-    Account, AutostartEntry, BrowserKind, HiddenProcess, KernelModules, LogAccess, PathEntry, ProcessInfo, RawSocket,
-    ScheduleStatus, SpecialFile, TargetSocket,
+    Account, AutostartEntry, BrowserKind, FirewallChange, FirewallStatus, HiddenProcess, KernelModules, LogAccess,
+    PathEntry, ProcessInfo, RawSocket, ScheduleStatus, SpecialFile, TargetSocket,
 };
 
 pub const SYSTEM_NAME: &str = "Linux";
@@ -336,77 +336,241 @@ pub fn explain_close_failure(complaint: &str) -> String {
 
 // --- the firewall ---------------------------------------------------------
 
-/// The nftables table scripts/setup-nftables.sh creates.
+/// The nftables table every block goes into.
 const TABLE: &str = "grtsentry";
 
-pub fn block_address(ip: &IpAddr) -> Result<(), String> {
-    let set = if ip.is_ipv4() { "blacklist" } else { "blacklist6" };
-    let element = format!("{{ {ip} }}");
-    nft(&["add", "element", "inet", TABLE, set, &element]).map_err(explain_nft)?;
-    Ok(())
-}
+/// What the packages install: the program, run as root to change the
+/// firewall, and the service that puts the blocks back at startup.
+const INSTALLED: &str = "/usr/bin/grt-sentry";
+const FIREWALL_SERVICE: &str = "/usr/lib/systemd/system/grt-sentry-firewall.service";
+/// The blocks the service puts back, one per line: an address, then when it lifts or "-".
+const KEPT: &str = "/var/lib/grt-sentry/blocked";
+/// The boot the table was last made in, so a scan can tell a restart emptied it.
+const RESTORED: &str = "/run/grt-sentry/firewall";
 
-pub fn unblock_address(ip: &IpAddr) -> Result<(), String> {
-    let set = if ip.is_ipv4() { "blacklist" } else { "blacklist6" };
-    let element = format!("{{ {ip} }}");
-    nft(&["delete", "element", "inet", TABLE, set, &element]).map_err(explain_nft)?;
-    Ok(())
+/// Every set holds one family, so an address goes to the set of its own.
+fn permanent_set(ip: &IpAddr) -> &'static str {
+    if ip.is_ipv4() { "blacklist" } else { "blacklist6" }
 }
-
-/// Root changes the firewall itself, under the profile's own rule for nft;
-/// anyone else asks through pkexec.
-fn nft(args: &[&str]) -> Result<String, String> {
-    if is_elevated() {
-        run_plain("nft", args)
-    } else {
-        run_privileged("nft", args)
-    }
-}
-
-/// nftables drops an element by itself when its timeout runs out.
-pub const BLOCKS_EXPIRE: bool = true;
 
 /// The set for one address family, IPv4 or IPv6, whose elements time out.
 fn timed_set(ip: &IpAddr) -> &'static str {
     if ip.is_ipv4() { "autoblock" } else { "autoblock6" }
 }
 
-/// Blocks addresses for a number of hours, in one command and so one password.
-pub fn block_for(ips: &[IpAddr], hours: i64) -> Result<(), String> {
-    let mut args: Vec<String> = Vec::new();
-    for set in ["autoblock", "autoblock6"] {
-        let elements: Vec<String> =
-            ips.iter().filter(|ip| timed_set(ip) == set).map(|ip| format!("{ip} timeout {hours}h")).collect();
-        if elements.is_empty() {
-            continue;
-        }
-        if !args.is_empty() {
-            args.push(";".to_string());
-        }
-        args.extend(["add", "element", "inet", TABLE, set].map(String::from));
-        args.push(format!("{{ {} }}", elements.join(", ")));
+/// The table, its sets and rules, then the changes, as one nft transaction.
+///
+/// Every part may run again on a table that exists, so after a restart the
+/// first change brings the table back. Letting go adds before deleting, so an
+/// address a restart already dropped is not an error.
+fn nft_script(changes: &[FirewallChange], now: i64) -> String {
+    let mut parts = vec![format!("add table inet {TABLE}")];
+    for (set, kind, flags, comment) in [
+        ("blacklist", "ipv4_addr", "flags interval", "addresses blocked from GRT Sentry"),
+        ("blacklist6", "ipv6_addr", "flags interval", "addresses blocked from GRT Sentry"),
+        ("autoblock", "ipv4_addr", "flags timeout; timeout 24h", "blocked for a day by GRT Sentry"),
+        ("autoblock6", "ipv6_addr", "flags timeout; timeout 24h", "blocked for a day by GRT Sentry"),
+    ] {
+        parts.push(format!("add set inet {TABLE} {set} {{ type {kind}; {flags}; comment \"{comment}\"; }}"));
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    nft(&refs).map_err(explain_nft)?;
+    for (chain, direction) in [("output", "daddr"), ("input", "saddr")] {
+        parts.push(format!("add chain inet {TABLE} {chain} {{ type filter hook {chain} priority 0; policy accept; }}"));
+        parts.push(format!("flush chain inet {TABLE} {chain}"));
+        for (family, set) in [("ip", "blacklist"), ("ip6", "blacklist6"), ("ip", "autoblock"), ("ip6", "autoblock6")] {
+            parts.push(format!("add rule inet {TABLE} {chain} {family} {direction} @{set} drop"));
+        }
+    }
+    for change in changes {
+        match change {
+            FirewallChange::Block(ip, None) => {
+                parts.push(format!("add element inet {TABLE} {} {{ {ip} }}", permanent_set(ip)));
+            }
+            FirewallChange::Block(ip, Some(until)) if *until > now => {
+                parts.push(format!("add element inet {TABLE} {} {{ {ip} timeout {}s }}", timed_set(ip), until - now));
+            }
+            FirewallChange::Block(..) => {}
+            FirewallChange::Unblock(ip) => {
+                parts.push(format!("add element inet {TABLE} {} {{ {ip} }}", permanent_set(ip)));
+                parts.push(format!("delete element inet {TABLE} {} {{ {ip} }}", permanent_set(ip)));
+                parts.push(format!("add element inet {TABLE} {} {{ {ip} timeout 1s }}", timed_set(ip)));
+                parts.push(format!("delete element inet {TABLE} {} {{ {ip} }}", timed_set(ip)));
+            }
+        }
+    }
+    parts.join(" ; ")
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Where the packages are installed, blocks go through the installed program
+/// so that they are kept for the next startup.
+fn managed() -> bool {
+    Path::new(FIREWALL_SERVICE).is_file() && Path::new(INSTALLED).is_file()
+}
+
+/// Makes the changes: as root directly, otherwise with one password.
+pub fn change_firewall(changes: &[FirewallChange]) -> Result<(), String> {
+    if is_elevated() {
+        return apply_as_root(changes);
+    }
+    if managed() {
+        let mut args = vec!["--firewall".to_string()];
+        args.extend(changes.iter().map(firewall_arg));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        return run_privileged(INSTALLED, &refs).map(|_| ()).map_err(explain_nft);
+    }
+    run_privileged("nft", &[&nft_script(changes, unix_now())]).map(|_| ()).map_err(explain_nft)
+}
+
+/// Re-adding is harmless, so a list of every block may be sent again.
+pub const REASSERT_BLOCKS: bool = true;
+
+/// "+addr", "+addr@until" or "-addr", for `--firewall`.
+fn firewall_arg(change: &FirewallChange) -> String {
+    match change {
+        FirewallChange::Block(ip, None) => format!("+{ip}"),
+        FirewallChange::Block(ip, Some(until)) => format!("+{ip}@{until}"),
+        FirewallChange::Unblock(ip) => format!("-{ip}"),
+    }
+}
+
+fn parse_firewall_arg(arg: &str) -> Result<FirewallChange, String> {
+    let bad = || format!("{arg} is not +address, +address@time or -address.");
+    if let Some(rest) = arg.strip_prefix('-') {
+        return rest.parse().map(FirewallChange::Unblock).map_err(|_| bad());
+    }
+    let rest = arg.strip_prefix('+').ok_or_else(bad)?;
+    let (ip, until) = match rest.split_once('@') {
+        Some((ip, until)) => (ip, Some(until.parse::<i64>().map_err(|_| bad())?)),
+        None => (rest, None),
+    };
+    Ok(FirewallChange::Block(ip.parse().map_err(|_| bad())?, until))
+}
+
+/// `grt-sentry --firewall restore`, or a list of changes, run as root by the
+/// service at startup or through pkexec.
+pub fn firewall_command(args: &[String]) -> Result<String, String> {
+    if !is_elevated() {
+        return Err("--firewall changes the firewall, so it runs only as root.".to_string());
+    }
+    if args.len() == 1 && args[0] == "restore" {
+        let changes: Vec<FirewallChange> =
+            read_kept().into_iter().map(|(ip, until)| FirewallChange::Block(ip, until)).collect();
+        apply_as_root(&changes)?;
+        return Ok(format!("The firewall table is in place, with {} kept {}.", changes.len(), if changes.len() == 1 { "block" } else { "blocks" }));
+    }
+    let changes = args.iter().map(|a| parse_firewall_arg(a)).collect::<Result<Vec<_>, _>>()?;
+    if changes.is_empty() {
+        return Err("--firewall needs restore, or changes such as +203.0.113.9 or -203.0.113.9.".to_string());
+    }
+    apply_as_root(&changes)?;
+    Ok(format!("{} {} made.", changes.len(), if changes.len() == 1 { "change" } else { "changes" }))
+}
+
+fn apply_as_root(changes: &[FirewallChange]) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("a test asked to change the firewall".to_string());
+    }
+    let now = unix_now();
+    run_plain("nft", &[&nft_script(changes, now)]).map_err(explain_nft)?;
+    if Path::new(FIREWALL_SERVICE).is_file() {
+        keep(changes, now)?;
+    }
+    if let Some(boot) = boot_id() {
+        let _ = fs::create_dir_all(Path::new(RESTORED).parent().unwrap());
+        let _ = fs::write(RESTORED, format!("{boot}\n"));
+    }
     Ok(())
 }
 
+/// The kept blocks that have not lifted yet.
+fn read_kept() -> Vec<(IpAddr, Option<i64>)> {
+    read_kept_at(Path::new(KEPT), unix_now())
+}
+
+fn read_kept_at(file: &Path, now: i64) -> Vec<(IpAddr, Option<i64>)> {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (ip, until) = line.split_once(' ')?;
+            let until = if until == "-" { None } else { Some(until.parse::<i64>().ok()?) };
+            Some((ip.parse().ok()?, until))
+        })
+        .filter(|(_, until)| until.is_none_or(|t| t > now))
+        .collect()
+}
+
+/// Writes the kept blocks with the changes applied, whole or not at all.
+fn keep(changes: &[FirewallChange], now: i64) -> Result<(), String> {
+    keep_at(Path::new(KEPT), changes, now)
+}
+
+fn keep_at(file: &Path, changes: &[FirewallChange], now: i64) -> Result<(), String> {
+    let mut kept: std::collections::BTreeMap<IpAddr, Option<i64>> = read_kept_at(file, now).into_iter().collect();
+    for change in changes {
+        match change {
+            FirewallChange::Block(ip, until) if until.is_none_or(|t| t > now) => {
+                kept.insert(*ip, *until);
+            }
+            FirewallChange::Block(..) => {}
+            FirewallChange::Unblock(ip) => {
+                kept.remove(ip);
+            }
+        }
+    }
+    let text: String = kept
+        .iter()
+        .map(|(ip, until)| match until {
+            Some(t) => format!("{ip} {t}\n"),
+            None => format!("{ip} -\n"),
+        })
+        .collect();
+    let dir = file.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot make {}: {e}", dir.display()))?;
+    let partial = dir.join("blocked.partial");
+    fs::write(&partial, text).map_err(|e| format!("Cannot write {}: {e}", partial.display()))?;
+    let _ = fs::set_permissions(&partial, fs::Permissions::from_mode(0o644));
+    fs::rename(&partial, file).map_err(|e| format!("Cannot write {}: {e}", file.display()))
+}
+
+/// The addresses the service will put back at the next startup.
+pub fn kept_blocks() -> Option<Vec<String>> {
+    managed().then(|| read_kept().into_iter().map(|(ip, _)| ip.to_string()).collect())
+}
+
+/// This boot's identity: it changes at every startup.
+pub fn boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn firewall_status() -> FirewallStatus {
+    if !firewall_ready() {
+        return FirewallStatus::Unavailable;
+    }
+    if !managed() {
+        return FirewallStatus::Volatile;
+    }
+    match (fs::read_to_string(RESTORED), boot_id()) {
+        (Ok(seen), Some(boot)) if seen.trim() == boot => FirewallStatus::Kept,
+        _ => FirewallStatus::NotRestored,
+    }
+}
+
+/// nftables drops an element by itself when its timeout runs out.
+pub const BLOCKS_EXPIRE: bool = true;
+
 pub fn unblock_for(ip: &IpAddr) -> Result<(), String> {
-    let element = format!("{{ {ip} }}");
-    nft(&["delete", "element", "inet", TABLE, timed_set(ip), &element]).map_err(explain_nft)?;
-    Ok(())
+    change_firewall(&[FirewallChange::Unblock(*ip)])
 }
 
 fn explain_nft(error: String) -> String {
-    if error.contains("No such file or directory") || error.contains("does not exist") {
-        return format!(
-            "The firewall table or set this program uses does not exist yet. Run scripts/setup-nftables.sh once, with sudo, to create it; a table made before 0.4 needs it again for the sets that lift after a day. ({error})"
-        );
-    }
     if error.contains("File exists") {
         return "That address is already in the blocked set.".to_string();
     }
-    error
+    format!("The firewall did not take the change: {error}")
 }
 
 pub fn firewall_ready() -> bool {
@@ -414,7 +578,7 @@ pub fn firewall_ready() -> bool {
 }
 
 pub fn firewall_note() -> &'static str {
-    "nftables, through scripts/setup-nftables.sh"
+    "nftables"
 }
 
 // --- processes ------------------------------------------------------------
@@ -456,6 +620,95 @@ pub fn elevation_note() -> &'static str {
 
 /// Linux does not need the program itself to be privileged: the two
 /// operations that do ask for it when they run.
+/// USB devices, from sysfs.
+pub fn usb_devices() -> Vec<super::UsbDevice> {
+    let read = |dir: &Path, name: &str| fs::read_to_string(dir.join(name)).map(|s| s.trim().to_string()).unwrap_or_default();
+    let hex = |dir: &Path, name: &str| u8::from_str_radix(&read(dir, name), 16).unwrap_or(0);
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else { return out };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let (vendor, product) = (read(&dir, "idVendor"), read(&dir, "idProduct"));
+        if vendor.is_empty() {
+            continue;
+        }
+        let mut kinds = Vec::new();
+        let mut keyboard = false;
+        if let Ok(interfaces) = fs::read_dir(&dir) {
+            for interface in interfaces.flatten().map(|i| i.path()).filter(|p| p.join("bInterfaceClass").exists()) {
+                let (class, sub, protocol) = (hex(&interface, "bInterfaceClass"), hex(&interface, "bInterfaceSubClass"), hex(&interface, "bInterfaceProtocol"));
+                keyboard |= class == 3 && protocol == 1;
+                let kind = crate::usb::class_name(class, sub, protocol).to_string();
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+        }
+        let id = format!("{vendor}:{product}");
+        out.push(super::UsbDevice {
+            key: format!("{id}:{}", read(&dir, "serial")),
+            id,
+            maker: read(&dir, "manufacturer"),
+            product: read(&dir, "product"),
+            kinds,
+            keyboard,
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.dedup_by(|a, b| a.key == b.key);
+    out
+}
+
+/// The mappings of a process, from `/proc/<pid>/maps`.
+pub fn regions(pid: i32) -> Option<Vec<super::Region>> {
+    let text = fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    Some(parse_maps(&text))
+}
+
+pub fn parse_maps(text: &str) -> Vec<super::Region> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(6, ' ');
+            let (range, perms) = (fields.next()?, fields.next()?);
+            let path = fields.nth(3).unwrap_or("").trim_start().to_string();
+            let (start, end) = range.split_once('-')?;
+            Some(super::Region {
+                start: u64::from_str_radix(start, 16).ok()?,
+                end: u64::from_str_radix(end, 16).ok()?,
+                executable: perms.contains('x'),
+                path,
+            })
+        })
+        .collect()
+}
+
+/// Reads another process's memory, which takes root and the right to trace.
+pub fn read_memory(pid: i32, start: u64, len: usize) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::open(format!("/proc/{pid}/mem")).ok()?;
+    let mut buffer = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        match file.read_at(&mut buffer[filled..], start + filled as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    buffer.truncate(filled);
+    (filled > 0).then_some(buffer)
+}
+
+/// The libraries `LD_PRELOAD` puts into one process, from its environment.
+pub fn preloads(pid: i32) -> Vec<String> {
+    let Ok(environ) = fs::read(format!("/proc/{pid}/environ")) else { return Vec::new() };
+    environ
+        .split(|&b| b == 0)
+        .filter_map(|entry| entry.strip_prefix(b"LD_PRELOAD="))
+        .flat_map(|value| String::from_utf8_lossy(value).split([':', ' ']).map(str::to_string).collect::<Vec<_>>())
+        .filter(|library| !library.is_empty())
+        .collect()
+}
+
 pub fn is_elevated() -> bool {
     unsafe_getuid() == 0
 }
@@ -488,6 +741,10 @@ pub fn run_plain(program: &str, args: &[&str]) -> Result<String, String> {
 /// `pkexec` exits 126 when the dialog is cancelled and 127 when no polkit
 /// agent is running, and both are translated into a sentence.
 pub fn run_privileged_capture(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    // A test must never ask for a password or change the machine it runs on.
+    if cfg!(test) {
+        return Err(format!("a test asked to run {program} as root"));
+    }
     if !elevation_available() {
         return Err(
             "This needs administrator rights, and pkexec is not installed. Install the policykit-1 package, or run the equivalent command yourself in a terminal."
@@ -780,6 +1037,34 @@ pub fn kernel_modules() -> Option<KernelModules> {
     Some(KernelModules { listed, sysfs })
 }
 
+/// Mode, owner and extended attributes of a file, in one comparable line.
+/// Attribute values are hashed, since a capability or a label is binary.
+pub fn file_attributes(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut names = vec![0u8; 4096];
+    // SAFETY: the path is NUL-terminated and the buffer length is passed.
+    let listed = unsafe { libc::llistxattr(c_path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    let mut attributes = Vec::new();
+    for name in names[..listed.max(0) as usize].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let Ok(c_name) = std::ffi::CString::new(name) else { continue };
+        let mut value = vec![0u8; 4096];
+        // SAFETY: as above, for one attribute's value.
+        let read = unsafe { libc::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        let digest = format!("{:x}", Sha256::digest(&value[..read.max(0) as usize]));
+        attributes.push(format!("{}={}", String::from_utf8_lossy(name), &digest[..12]));
+    }
+    attributes.sort();
+    let mut line = format!("mode {:04o}, owner {}:{}", meta.mode() & 0o7777, meta.uid(), meta.gid());
+    if !attributes.is_empty() {
+        line.push_str(&format!(", attributes {}", attributes.join(" ")));
+    }
+    Some(line)
+}
+
 /// Permitted capabilities from a file's security.capability attribute.
 fn file_capabilities(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -989,15 +1274,27 @@ pub fn harden_process() {}
 
 /// What confines this process, in one line for the settings page.
 pub fn confinement() -> String {
-    let label = fs::read_to_string("/proc/self/attr/apparmor/current")
-        .or_else(|_| fs::read_to_string("/proc/self/attr/current"))
-        .unwrap_or_default();
-    let label = label.trim_end_matches(['\0', '\n']).trim();
+    let clean = |s: String| s.trim_end_matches(['\0', '\n']).trim().to_string();
+    // On SELinux systems attr/current holds a context, not an AppArmor label.
+    if Path::new("/sys/fs/selinux/enforce").exists() {
+        let context = clean(fs::read_to_string("/proc/self/attr/current").unwrap_or_default());
+        return if context.is_empty() || context.contains("unconfined_t") {
+            "not confined: this system uses SELinux, and there is no SELinux policy for GRT Sentry, so it runs with the account's own rights".to_string()
+        } else {
+            format!("SELinux, {context}")
+        };
+    }
+    let label = clean(fs::read_to_string("/proc/self/attr/apparmor/current").or_else(|_| fs::read_to_string("/proc/self/attr/current")).unwrap_or_default());
     if label.is_empty() || label == "unconfined" {
         "not confined: the AppArmor profile is not loaded for this copy, which is the case for a build run from its folder".to_string()
     } else {
         format!("AppArmor, {label}")
     }
+}
+
+/// Whether the process runs under a profile of its own.
+pub fn confined() -> bool {
+    !confinement().starts_with("not confined")
 }
 
 /// The SSH server's configuration with its includes spliced in, when an SSH
@@ -1031,7 +1328,7 @@ pub fn sshd_config() -> Option<String> {
 
 /// A `dir/*.suffix` pattern, which is the only shape sshd's includes take in
 /// practice.
-fn expand_glob(pattern: &str) -> Vec<PathBuf> {
+pub fn expand_glob(pattern: &str) -> Vec<PathBuf> {
     let Some((dir, file)) = pattern.rsplit_once('/') else { return vec![] };
     let Some((prefix, suffix)) = file.split_once('*') else { return vec![PathBuf::from(pattern)] };
     let mut found: Vec<PathBuf> = fs::read_dir(dir)
@@ -1420,7 +1717,41 @@ pub fn entry_path_for(source: &str, file: &str) -> Option<PathBuf> {
 /// How much of the end of the log to read, which is some thousands of lines.
 const TAIL_BYTES: u64 = 512 * 1024;
 
+/// The end of the log, with the end of the one before it when the log was
+/// rotated within the last day.
 pub fn read_auth_log(path: &str) -> LogAccess {
+    let text = match read_log_tail(path) {
+        LogAccess::Ok(text) => text,
+        other => return other,
+    };
+    let whole = fs::metadata(path).is_ok_and(|m| m.len() <= TAIL_BYTES);
+    let before = whole.then(|| rotated(Path::new(path))).flatten().map(|p| read_log_tail(&p.to_string_lossy()));
+    match before {
+        Some(LogAccess::Ok(older)) => LogAccess::Ok(format!("{older}\n{text}")),
+        _ => LogAccess::Ok(text),
+    }
+}
+
+/// The newest rotated copy written in the last day: `auth.log.1`, or
+/// `secure-20261227` where logrotate names them by date.
+fn rotated(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let day = std::time::Duration::from_secs(24 * 3600);
+    fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let other = e.file_name();
+            let rest = other.to_str().and_then(|n| n.strip_prefix(name)).unwrap_or("");
+            rest == ".1" || rest.strip_prefix('-').is_some_and(|d| d.len() >= 8 && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path())))
+        .filter(|(at, _)| at.elapsed().map_or(true, |age| age < day))
+        .max()
+        .map(|(_, path)| path)
+}
+
+fn read_log_tail(path: &str) -> LogAccess {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = match fs::File::open(path) {
@@ -1512,6 +1843,7 @@ pub fn schedule_install(frequency: &str, executable: &Path) -> Result<(), String
          [Service]\n\
          Type=oneshot\n\
          ExecStart={} --scan\n\
+         SuccessExitStatus=1\n\
          Nice=10\n\
          IOSchedulingClass=idle\n",
         unit_quoted(executable)
@@ -1536,6 +1868,49 @@ pub fn schedule_install(frequency: &str, executable: &Path) -> Result<(), String
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", TIMER])?;
     Ok(())
+}
+
+const WATCH_SERVICE: &str = "grt-sentry-watch.service";
+
+/// The background watch as a user service, started now and at every login.
+pub fn watch_install(executable: &Path) -> Result<(), String> {
+    let dir = unit_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let service = format!(
+        "[Unit]\n\
+         Description=GRT Sentry background watch\n\
+         \n\
+         [Service]\n\
+         ExecStart={} --watch\n\
+         Restart=on-failure\n\
+         RestartSec=30\n\
+         Nice=10\n\
+         IOSchedulingClass=idle\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        unit_quoted(executable)
+    );
+    fs::write(dir.join(WATCH_SERVICE), service).map_err(|e| format!("Cannot write the service unit: {e}"))?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", WATCH_SERVICE])?;
+    // A restart, so a running watch picks up new settings.
+    systemctl(&["restart", WATCH_SERVICE])?;
+    Ok(())
+}
+
+pub fn watch_remove() -> Result<(), String> {
+    let _ = systemctl(&["disable", "--now", WATCH_SERVICE]);
+    let _ = fs::remove_file(unit_dir().join(WATCH_SERVICE));
+    let _ = systemctl(&["daemon-reload"]);
+    Ok(())
+}
+
+/// Whether the watch is set to start, and whether it runs now.
+pub fn watch_status() -> (bool, bool) {
+    let installed = unit_dir().join(WATCH_SERVICE).is_file();
+    let running = installed && systemctl(&["is-active", WATCH_SERVICE]).is_ok_and(|s| s.trim() == "active");
+    (installed, running)
 }
 
 pub fn schedule_remove() -> Result<(), String> {
@@ -1564,7 +1939,24 @@ pub fn schedule_status() -> ScheduleStatus {
         .and_then(|text| text.lines().next().map(|l| l.trim().to_string()))
         .filter(|l| !l.is_empty());
 
-    ScheduleStatus { installed, enabled, frequency, next_run, supported: scheduling_supported() }
+    let other_program = fs::read_to_string(dir.join(SERVICE))
+        .ok()
+        .and_then(|text| unit_program(&text))
+        .filter(|program| crate::schedule::own_executable().is_ok_and(|own| !same_file(Path::new(program), &own)));
+
+    ScheduleStatus { installed, enabled, frequency, next_run, other_program, supported: scheduling_supported() }
+}
+
+/// The program a unit of ours starts, its quoting undone.
+fn unit_program(unit: &str) -> Option<String> {
+    let line = unit.lines().find_map(|l| l.trim().strip_prefix("ExecStart="))?;
+    let program = line.strip_suffix(" --scan").unwrap_or(line).trim();
+    let bare = program.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(program);
+    Some(bare.replace("%%", "%").replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 // --- notification ---------------------------------------------------------
@@ -1587,6 +1979,72 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_of_a_unit_is_read_back_as_it_was_written() {
+        let path = Path::new("/home/u/My \"100%\" tools/grt-sentry");
+        assert_eq!(unit_program(&format!("[Service]\nExecStart={} --scan\n", unit_quoted(path))).as_deref(), path.to_str());
+        assert_eq!(unit_program("[Service]\nExecStart=/home/u/.local/bin/grt-sentry --scan\n").as_deref(), Some("/home/u/.local/bin/grt-sentry"));
+        assert_eq!(unit_program("[Service]\n"), None);
+    }
+
+    #[test]
+    fn every_change_brings_the_whole_table_with_it() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let six: IpAddr = "2001:db8::9".parse().unwrap();
+        let script = nft_script(
+            &[FirewallChange::Block(ip, None), FirewallChange::Block(six, Some(1_000 + 3_600)), FirewallChange::Block(ip, Some(10))],
+            1_000,
+        );
+        assert!(script.starts_with("add table inet grtsentry ; add set inet grtsentry blacklist "));
+        assert_eq!(script.matches("flush chain").count(), 2);
+        assert_eq!(script.matches("add rule").count(), 8);
+        assert!(script.ends_with(
+            "add element inet grtsentry blacklist { 203.0.113.9 } ; add element inet grtsentry autoblock6 { 2001:db8::9 timeout 3600s }"
+        ));
+        let gone = nft_script(&[FirewallChange::Unblock(ip)], 0);
+        assert!(gone.ends_with(
+            "add element inet grtsentry blacklist { 203.0.113.9 } ; delete element inet grtsentry blacklist { 203.0.113.9 } ; \
+             add element inet grtsentry autoblock { 203.0.113.9 timeout 1s } ; delete element inet grtsentry autoblock { 203.0.113.9 }"
+        ));
+    }
+
+    #[test]
+    fn firewall_arguments_go_back_and_forth_and_nothing_else_passes() {
+        for change in [
+            FirewallChange::Block("203.0.113.9".parse().unwrap(), None),
+            FirewallChange::Block("2001:db8::9".parse().unwrap(), Some(1_798_000_000)),
+            FirewallChange::Unblock("203.0.113.9".parse().unwrap()),
+        ] {
+            assert_eq!(parse_firewall_arg(&firewall_arg(&change)).unwrap(), change);
+        }
+        for bad in ["203.0.113.9", "+203.0.113.9 } ; flush ruleset", "+example.com", "+1.2.3.4@soon", "-", "restore"] {
+            assert!(parse_firewall_arg(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn kept_blocks_follow_the_changes_and_drop_what_lifted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("grt-sentry").join("blocked");
+        let a: IpAddr = "203.0.113.9".parse().unwrap();
+        let b: IpAddr = "198.51.100.4".parse().unwrap();
+        let c: IpAddr = "2001:db8::9".parse().unwrap();
+        keep_at(&file, &[FirewallChange::Block(a, None), FirewallChange::Block(b, Some(2_000)), FirewallChange::Block(c, Some(500))], 1_000)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "198.51.100.4 2000\n203.0.113.9 -\n");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o644);
+        keep_at(&file, &[FirewallChange::Unblock(a)], 1_500).unwrap();
+        assert_eq!(read_kept_at(&file, 1_500), vec![(b, Some(2_000))]);
+        assert!(read_kept_at(&file, 2_000).is_empty());
+    }
+
+    #[test]
+    fn firewall_command_refuses_anyone_but_root() {
+        if !is_elevated() {
+            assert!(firewall_command(&["restore".to_string()]).is_err());
+        }
+    }
 
     fn target(tcp: bool, remote: &str, remote_port: u16, local_port: u16) -> TargetSocket {
         TargetSocket {

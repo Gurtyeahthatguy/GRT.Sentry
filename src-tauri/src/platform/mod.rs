@@ -47,6 +47,27 @@ pub struct TargetSocket {
     pub remote_port: u16,
 }
 
+/// One change to the firewall: an address blocked until a moment or for good, or let go.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FirewallChange {
+    Block(IpAddr, Option<i64>),
+    Unblock(IpAddr),
+}
+
+/// Whether the blocks in the firewall survive a restart.
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FirewallStatus {
+    /// No firewall this program can drive.
+    Unavailable,
+    /// Blocks are kept, and were put back at this startup.
+    Kept,
+    /// Blocks are kept, but nothing put them back at this startup.
+    NotRestored,
+    /// A restart empties the firewall.
+    Volatile,
+}
+
 /// What a scheduled scan looks like right now.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ScheduleStatus {
@@ -54,6 +75,8 @@ pub struct ScheduleStatus {
     pub enabled: bool,
     pub frequency: Option<String>,
     pub next_run: Option<String>,
+    /// The program the schedule starts, when it is another copy than this one.
+    pub other_program: Option<String>,
     /// False where this system has no scheduler this program can drive.
     pub supported: bool,
 }
@@ -80,7 +103,7 @@ pub struct AutostartEntry {
 /// Where a startup entry is declared, when it is a file.
 pub fn autostart_entry_path(key: &str) -> Option<PathBuf> {
     let (source, file) = key.split_once(':')?;
-    entry_path_for(source, file)
+    crate::backdoors::entry_path(source, file).or_else(|| entry_path_for(source, file))
 }
 
 /// A running process, as far as this user can see it.
@@ -90,6 +113,31 @@ pub struct ProcessInfo {
     pub name: String,
     /// What the executable link says, " (deleted)" included, when readable.
     pub exe: Option<String>,
+}
+
+/// One USB device, as the system lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsbDevice {
+    /// Stable across plugging: vendor, product and serial number.
+    pub key: String,
+    /// "vendor:product" in hex.
+    pub id: String,
+    pub maker: String,
+    pub product: String,
+    /// What its interfaces say it is.
+    pub kinds: Vec<String>,
+    pub keyboard: bool,
+}
+
+/// One stretch of a process's memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    pub start: u64,
+    pub end: u64,
+    pub executable: bool,
+    /// The file behind it, " (deleted)" included; empty when anonymous, and
+    /// on Windows "[image]" or "[mapped]" for what a file backs.
+    pub path: String,
 }
 
 /// A process the kernel answers for but the process list leaves out.

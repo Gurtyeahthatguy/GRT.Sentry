@@ -37,4 +37,10 @@ fn pack_rules() {
     let packed: Vec<u8> = text.bytes().map(|b| b ^ KEY).collect();
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("rules.bin");
     std::fs::write(out, packed).expect("OUT_DIR is writable");
+
+    // The log rules, packed the same way.
+    let logs = std::fs::read_to_string(dir.join("logs.rules")).expect("rules/logs.rules");
+    let packed: Vec<u8> = logs.bytes().map(|b| b ^ KEY).collect();
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("logs.bin");
+    std::fs::write(out, packed).expect("OUT_DIR is writable");
 }

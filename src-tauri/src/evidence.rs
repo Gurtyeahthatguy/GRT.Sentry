@@ -91,7 +91,7 @@ fn keys(issue: &Issue, target: &IssueTarget) -> Vec<String> {
         IssueTarget::Baseline { key, .. } => vec![key.clone()],
         IssueTarget::Autostart { key, name } => vec![key.clone(), name.clone()],
         IssueTarget::Packages { names } | IssueTarget::BlockProposal { ips: names } => names.clone(),
-        IssueTarget::Informational => vec![issue.location.clone()],
+        IssueTarget::Informational | IssueTarget::Noted { .. } => vec![issue.location.clone()],
     }
     .into_iter()
     .filter(|k| k.len() >= 3)

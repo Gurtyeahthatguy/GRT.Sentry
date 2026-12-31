@@ -1,7 +1,7 @@
 // The History tab: past scans, each as a report, and what changed between two.
 
 import { api, dialog } from "./api.js";
-import { askWhereToSave, button, clear, dateStamp, el, errorText, formatCount, formatTime, toast } from "./ui.js";
+import { askWhereToSave, button, clear, dateStamp, el, errorText, formatCount, formatTime, nameButtons, toast } from "./ui.js";
 
 export async function load() {
   const list = document.getElementById("scan-list");
@@ -34,6 +34,7 @@ export async function load() {
     const previous = scans[index + 1];
     if (previous) actions.append(button("What changed", () => showComparison(previous, scan)));
     if (index > 1) actions.append(button("Since then", () => showComparison(scan, scans[0])));
+    nameButtons(actions, `the scan of ${formatTime(scan.timestamp)}`);
     card.append(actions);
     list.append(card);
   });

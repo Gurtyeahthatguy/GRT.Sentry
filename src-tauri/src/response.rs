@@ -6,6 +6,7 @@
 //! day, so a dynamic address does not stay blocked for whoever gets it next.
 
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 use rusqlite::Connection;
 
@@ -120,6 +121,29 @@ pub fn respond(conn: &Connection, findings: &mut Vec<Finding>, after: u32, at: i
 
 /// Blocks a list of addresses for a day, in one call to the firewall.
 pub fn block_all(conn: &Connection, ips: &[String], after: u32) -> Result<usize, String> {
+    let parsed = blockable(ips)?;
+    let until = db::now() + BLOCK_HOURS * 3600;
+    crate::firewall::change_held(conn, &for_a_day(&parsed, until))?;
+    record_blocks(conn, &parsed, after, until);
+    Ok(parsed.len())
+}
+
+/// The same from a button, where pkexec may wait for a password: the database
+/// is locked only to record.
+pub fn block_all_asking(db: &Mutex<Connection>, ips: &[String], after: u32) -> Result<usize, String> {
+    let parsed = blockable(ips)?;
+    let until = db::now() + BLOCK_HOURS * 3600;
+    crate::firewall::change(db, &for_a_day(&parsed, until))?;
+    record_blocks(&db.lock().unwrap(), &parsed, after, until);
+    Ok(parsed.len())
+}
+
+fn for_a_day(parsed: &[IpAddr], until: i64) -> Vec<platform::FirewallChange> {
+    parsed.iter().map(|ip| platform::FirewallChange::Block(*ip, Some(until))).collect()
+}
+
+/// The addresses, parsed, when every one of them may be blocked.
+fn blockable(ips: &[String]) -> Result<Vec<IpAddr>, String> {
     let mut parsed = Vec::new();
     for raw in ips {
         let ip: IpAddr = raw.trim().parse().map_err(|_| format!("{raw} is not an IP address."))?;
@@ -131,30 +155,30 @@ pub fn block_all(conn: &Connection, ips: &[String], after: u32) -> Result<usize,
     if parsed.is_empty() {
         return Err("There is no address to block.".to_string());
     }
+    Ok(parsed)
+}
 
-    platform::block_for(&parsed, BLOCK_HOURS)?;
-
-    let expires = db::now() + BLOCK_HOURS * 3600;
+fn record_blocks(conn: &Connection, parsed: &[IpAddr], after: u32, expires: i64) {
     let reason = format!("over {after} failed logins; lifts after {BLOCK_HOURS} hours");
-    for ip in &parsed {
+    for ip in parsed {
         let ip = ip.to_string();
         let _ = db::put_block(conn, &ip, Some(expires));
         actionlog::record(conn, actionlog::kind::AUTO_BLOCK, &ip, Some(&reason), true);
     }
-    Ok(parsed.len())
 }
 
 /// Takes an automatic block back before its day is over.
-pub fn lift(conn: &Connection, raw: &str) -> Result<String, String> {
+pub fn lift(db: &Mutex<Connection>, raw: &str) -> Result<String, String> {
     let ip: IpAddr = raw.trim().parse().map_err(|_| format!("{raw} is not an IP address."))?;
     let text = ip.to_string();
-    if let Some(Some(expires)) = db::block_expiry(conn, &text) {
+    if let Some(Some(expires)) = db::block_expiry(&db.lock().unwrap(), &text) {
         if expires <= db::now() && platform::BLOCKS_EXPIRE {
-            let _ = db::remove_block(conn, &text);
+            let _ = db::remove_block(&db.lock().unwrap(), &text);
             return Ok(format!("The block on {text} had already lifted."));
         }
     }
-    platform::unblock_for(&ip)?;
+    crate::firewall::change(db, &[platform::FirewallChange::Unblock(ip)])?;
+    let conn = &*db.lock().unwrap();
     let _ = db::remove_block(conn, &text);
     actionlog::record(conn, actionlog::kind::UNBLOCK_IP, &text, Some("automatic block lifted"), false);
     Ok(format!("{text} is no longer blocked."))
