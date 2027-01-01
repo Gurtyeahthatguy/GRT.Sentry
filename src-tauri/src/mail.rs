@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn a_single_message_file_is_read_when_it_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("1703136000.M1P2.host:2,S");
+        let path = dir.path().join("1703136000.M1P2.host");
         let conn = db::open_memory();
         std::fs::write(&path, mail("Invoice", "invoice.com", &samples::eicar())).unwrap();
         assert_eq!(stores(&[dir.path().to_path_buf()]), vec![(path.clone(), Format::Single)]);
