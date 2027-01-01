@@ -72,7 +72,7 @@ jobs:
           mkdir -p ~/.cache/tauri
           tool=~/.cache/tauri/linuxdeploy-plugin-appimage.AppImage
           curl -fsSL -o "$tool" https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
-          echo "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098  $tool" | sha256sum -c -
+          echo "04b51931f9c2625c5137e5c583d436908cfcbb83ca675558a0e539d23c1ebe13  $tool" | sha256sum -c -
           chmod +x "$tool"
           runtime=~/.cache/tauri/runtime-x86_64
           curl -fsSL -o "$runtime" https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64

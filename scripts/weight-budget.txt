@@ -1,10 +1,10 @@
 # kind kilobytes: the largest each file may be, built without the GeoLite2 database
 # Frozen on 22 December 2026 for 1.0, after the dependency update, about 1% over what was measured; the Windows installer from 0.5.0 plus the Linux growth.
-# The Windows program on 27 December 2026, about 1% over the 19690 measured in a cross build.
+# The Windows program on 1 January 2027, about 1% over the 19909 measured on GitHub.
 # The AppImage on 27 December 2026, about 1% over the 91162 measured with the libraries of Ubuntu 26.04.
 # The Linux program on 31 December 2026, about 1% over the 18722 measured with the last fixes.
 binary 18900
-exe 19900
+exe 20100
 deb 7900
 rpm 7900
 appimage 92100
